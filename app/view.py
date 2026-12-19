@@ -12,6 +12,7 @@ class View(QOpenGLWidget):
     def __init__(self, window):
         super().__init__()
         self.ui = window
+        self.deck = None
         self.drag = None
         self.place = 0
         self.vinyl = 0
@@ -19,41 +20,74 @@ class View(QOpenGLWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
 
+    @property
+    def panorama(self):
+        return self.ui.screen_mode == "pair" and self.deck is not None
+
+    def sync_camera(self):
+        if self.panorama:
+            other = self.ui.view if self.deck == 0 else self.ui.left_view
+            other.yaw, other.pitch, other.zoom = self.yaw, self.pitch, self.zoom
+            other.update()
+        self.update()
+
     def reset(self):
         self.yaw = 0
         self.zoom = 1
-        self.pitch = math.atan2(.89, .456) if self.ui.focus is not None else math.radians(34.5+28*self.vinyl)
-        self.update()
+        if self.panorama:
+            self.pitch = math.pi/2
+        elif self.deck is not None:
+            self.pitch = math.atan2(.89, .456)
+        else:
+            self.pitch = math.radians(34.5+28*self.vinyl)
+        self.sync_camera()
 
     def initializeGL(self):
         self.scene = Scene()
 
     def camera(self):
         ratio = self.width()/max(1, self.height())
-        focus = self.ui.focus
+        focus = None if self.panorama else self.deck
         target = np.array([0 if focus is None else (-3.37, 3.37)[focus], .65, .13])
         v = self.vinyl
         dist = 5.15+2*v
         lens = dist/5.15*min(1.02-.34*v, ratio/(4.68-.39*v))
         if focus is not None:
             dist, lens = max(7.15, 8.95/ratio), 1
+        if self.panorama:
+            # Одна камера над центром микшера. Оба экрана охватывают одинаковую высоту.
+            target[2] = 0
+            narrow = min(s.geometry().width()/s.geometry().height() for s in self.ui.dual_screens)
+            dist = 20
+            lens = dist*math.tan(math.radians(16))/max(1.95, 2.94/narrow)
         sy, cy = math.sin(self.yaw), math.cos(self.yaw)
         cp = math.cos(self.pitch)
         back = np.array([sy*cp, math.sin(self.pitch), cy*cp])
         right = np.array([cy, 0, -sy])
-        eye = target+back*clamp(dist*self.zoom, 2.5, 70)
+        framing = max(p.framing for i, p in enumerate(self.ui.records) if focus in (None, i))
+        target[1] += .43*framing
+        distance = clamp(dist*self.zoom, 2.5, 70)
+        eye = target+back*(distance+framing*max(0., dist*1.32-distance))
         view = np.eye(4)
         view[:3,:3] = [right, np.cross(back, right), back]
         view[:3,3] = -view[:3,:3]@eye
         f = lens/math.tan(math.radians(16))
         projection = np.array([[f/ratio,0,0,0], [0,f,0,0], [0,0,-1.001,-.08], [0,0,-1,0]])
+        if self.panorama:
+            # Оптическая ось проходит по внутренней границе каждого экрана.
+            projection[0, 2] = 2*self.deck-1
         return projection@view, eye
 
     def paintGL(self):
         scale = self.devicePixelRatioF()
         size = round(self.width()*scale), round(self.height()*scale)
+        pair_aspect = 0
+        if self.panorama:
+            pair_aspect = 2*max(s.geometry().width()/s.geometry().height()
+                                for s in self.ui.dual_screens)
         self.scene.draw(self.defaultFramebufferObject(), size, *self.camera(),
-                        self.ui.mixer, self.ui.focus, self.place)
+                        self.ui.mixer, None if self.panorama else self.deck, self.place,
+                        self.ui.records, 2*self.deck-1 if self.panorama else 0, pair_aspect)
 
     def point(self, p, height=.918):
         vp, eye = self.camera()
@@ -68,15 +102,15 @@ class View(QOpenGLWidget):
         x, z = self.point(p)
         i = int(x > 0)
         u = x-(-3.37, 3.37)[i]
-        if self.ui.focus in (None, i):
-            if math.hypot(u+.48, z) < 1.51:
+        if self.panorama or self.deck in (None, i):
+            if not self.ui.records[i].height and math.hypot(u+.48, z) < 1.51:
                 return i, "record", math.atan2(z, u+.48)
             a, b = self.point(p, .74)
             if math.hypot(a-(-5.38, 1.36)[i], b-1.41) < .21:
                 return i, "play", 0
             if abs(u-1.96) < .17 and abs(z-.67) < .75:
                 return i, "speed", 0
-        if self.ui.focus is None:
+        if self.panorama or self.deck is None:
             if abs(x) < .7 and abs(z-1.44) < .22:
                 return i, "cross", 0
             if abs(abs(x)-.42) < .18:
@@ -114,7 +148,8 @@ class View(QOpenGLWidget):
         x, z = self.point(p)
         if kind == "orbit":
             self.yaw -= (p.x()-start.x())*.006
-            self.pitch = clamp(self.pitch+(p.y()-start.y())*.006, .05, 1.546)
+            self.pitch = clamp(self.pitch+(p.y()-start.y())*.006, .05, math.pi/2 if self.panorama else 1.546)
+            self.sync_camera()
             start = p
         elif kind == "record":
             angle = math.atan2(z, x-(-3.85, 2.89)[i])
@@ -133,6 +168,9 @@ class View(QOpenGLWidget):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        self.release_drag()
+
+    def release_drag(self):
         if self.drag and self.drag[1] == "record":
             i = self.drag[0]
             self.ui.command("release", i, self.ui.mixer.decks[i].target)
@@ -149,10 +187,12 @@ class View(QOpenGLWidget):
             d.speed = 1
         elif kind == "cross":
             self.ui.mixer.cross = .5
+        elif kind == "orbit" and self.panorama:
+            self.reset()
 
     def wheelEvent(self, e):
         self.zoom = clamp(self.zoom*1.12**(-e.angleDelta().y()/120), .3, 6)
-        self.update()
+        self.sync_camera()
 
     def dragEnterEvent(self, e):
         if e.source() is self.ui.table:
@@ -160,8 +200,22 @@ class View(QOpenGLWidget):
 
     def dropEvent(self, e):
         if e.source() is self.ui.table:
-            side = self.ui.focus
+            side = self.deck
             if side is None:
                 side = int(self.point(e.position())[0] > 0)
             self.ui.choose(side, self.ui.library[self.ui.table.currentRow()])
             e.acceptProposedAction()
+
+
+class LeftView(View):
+    """Левый экран с установкой или половиной панорамы."""
+
+    def reset(self):
+        super().reset()
+        if self.deck is None:
+            # Оставляем в кадре передние углы обеих дек.
+            self.zoom = 1.14
+
+    def closeEvent(self, event):
+        self.ui.leave_dual()
+        event.accept()

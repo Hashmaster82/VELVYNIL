@@ -119,10 +119,10 @@ class Mixer:
         for deck in self.decks:
             deck.bass, deck.returning = 1, False
 
-    def queue(self, i):
+    def queue(self, i, reserve=0):
         self.side = i
         a, b = self.decks[i], self.decks[1-i]
-        self.plan = transition(a.audio, b.audio, a.pos, 1 if a.returning else a.speed)
+        self.plan = transition(a.audio, b.audio, a.pos, 1 if a.returning else a.speed, reserve)
 
     def automate(self):
         m = self.plan

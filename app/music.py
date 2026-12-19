@@ -192,14 +192,16 @@ class Plan:
     active: bool = False
 
 
-def transition(a, b, pos, speed):
+def transition(a, b, pos, speed, reserve=0):
     ratio = a.bpm*speed/(b.bpm or 1)
     if min(a.confidence, b.confidence) > .34 and .92 <= ratio <= 1.08:
         bar = 240/a.bpm
         for bars in (16, 8, 4):
             length = bar*bars
             start = a.cue+math.floor((a.end-a.cue-length+.03)/(8*bar))*8*bar
-            if start >= pos and b.end-b.cue > length*ratio/speed+1:
+            if reserve and start < pos+reserve:
+                start = a.cue+math.floor((a.end-a.cue-length+.03)/(4*bar))*4*bar
+            if start >= pos+reserve and b.end-b.cue > length*ratio/speed+1:
                 return Plan(start, length, bars)
     left = max(.02, a.end-pos)
     length = min(4*speed, left*.8, b.duration*.35*speed)

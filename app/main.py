@@ -4,16 +4,18 @@ from functools import partial
 from pathlib import Path
 import random
 import sys
+from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtGui import QIcon, QImage, QPixmap, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHeaderView,
-    QLabel, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+    QLabel, QMenu, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import VERSION, music
+from .change import Change, CYCLE, HALF, resting
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
-from .view import View
+from .view import LeftView, View
 from .widgets import STYLE, Panel, button, clock, line, screen_button, slider, sync
 
 LAYOUT = Path(__file__).resolve().parents[1]/".velvynil-layout"
@@ -48,8 +50,13 @@ class Window(QWidget):
         self.resize(1280, 800)
         self.setAcceptDrops(True)
         self.mixer = Mixer()
+        self.changes = [None, None]
+        self.records = [resting(d) for d in self.mixer.decks]
         self.focus = self.restore = None
         self.screen_mode = None
+        self.left_view = None
+        self.dual_screens = ()
+        QApplication.instance().screenRemoved.connect(self.screen_removed)
         self.auto = False
         self.library = []
         self.pool = ThreadPoolExecutor(max_workers=2)
@@ -100,7 +107,9 @@ class Window(QWidget):
         self.exit_vinyl.move(12, 12)
         self.exit_vinyl.adjustSize()
         self.exit_vinyl.hide()
-        self.top.setLayout(line(logo, place, None, self.vinyl_button, "Винил", self.scale,
+        self.dual_button = button("2 монитора", self.monitor_menu)
+        self.dual_button.setToolTip("Выбрать раскладку на двух мониторах")
+        self.top.setLayout(line(logo, place, self.dual_button, None, self.vinyl_button, "Винил", self.scale,
                                 "Список", self.list_button, "   Громкость", volume,
                                 button("?", self.help)))
         root.addWidget(self.top)
@@ -120,7 +129,7 @@ class Window(QWidget):
         center = QVBoxLayout(mix)
         center.setContentsMargins(6, 2, 6, 2)
         center.addLayout(line(button("Дека A", lambda: self.solo(0)),
-                              button("Общий вид", self.view.reset),
+                              button("Общий вид", self.reset_camera),
                               button("Дека B", lambda: self.solo(1))))
         self.cross = slider(0, 1000, 500, self.balance, "Кроссфейдер")
         center.addLayout(line("A", self.cross, "B"))
@@ -162,8 +171,7 @@ class Window(QWidget):
             self.table.setColumnWidth(i, width)
         col.addWidget(self.table, 1)
         QShortcut(Qt.Key_Escape, self, activated=self.escape)
-        QShortcut(Qt.Key_Space, self, activated=lambda: self.play(self.focus if self.focus is not None
-                                                              else int(self.mixer.cross > .5)))
+        QShortcut(Qt.Key_Space, self, activated=lambda: self.play_visible(self.view))
         self.arrange(layout)
 
     def help(self):
@@ -174,11 +182,99 @@ class Window(QWidget):
             "Тяните ручки микшера вверх и вниз. Двойной щелчок сбрасывает настройку.\n\n"
             "Тяните фон для поворота камеры, колесо меняет масштаб. "
             "Значки у ползунка разворачивают вертушки или список с волнами. Esc — назад.\n\n"
+            "«2 монитора» — установка и управление на разных экранах или панорама "
+            "с микшером по центру. Esc на любом экране возвращает обычное окно.\n\n"
             "Перед автосведением выберите порядок. Изменение темпа, баланса или позиции "
             "отключает автоматику. Плейлисты хранят пути к MP3.")
 
     def world(self, index):
+        if self.dual_screens:
+            self.left_view.place = index
+            self.left_view.update()
         self.view.place = index
+        self.view.update()
+
+    def play_visible(self, view):
+        self.play(view.deck if view.deck is not None else int(self.mixer.cross > .5))
+
+    def reset_camera(self):
+        view = self.left_view if self.dual_screens else self.view
+        view.reset()
+
+    def monitor_menu(self):
+        screens = sorted(self.screen().virtualSiblings(), key=lambda s: s.geometry().center().x())
+        if len(screens) < 2:
+            QMessageBox.information(self, "2 монитора",
+                "Подключите второй монитор и выберите «Расширить» в настройках экрана Windows.")
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu { padding: 5px; border: 1px solid #333644; }"
+                           "QMenu::item { padding: 8px 18px; }"
+                           "QMenu::item:disabled { color: #ffc28f; background: #21232e; }"
+                           "QMenu::item:selected { background: #343747; }")
+        pairs = [(a, b) for i, a in enumerate(screens) for b in screens[i+1:]]
+        start = max(0, screens.index(self.screen())-1)
+        default = self.dual_screens or tuple(screens[start:start+2])
+        if default in pairs:
+            pairs.remove(default)
+        else:
+            default = pairs.pop(0)
+        choices = {}
+        for left, right in [default, *pairs]:
+            if len(screens) > 2:
+                menu.addAction(f"{left.name()}  →  {right.name()}").setEnabled(False)
+            for mode, title in (("desk", "Установка слева · Управление справа"),
+                                ("pair", "Панорама сверху · Микшер по центру")):
+                choices[menu.addAction(title)] = mode, left, right
+        if self.dual_screens:
+            menu.addSeparator()
+            menu.addAction("Один монитор    Esc", self.leave_dual)
+        choice = menu.exec(self.dual_button.mapToGlobal(self.dual_button.rect().bottomLeft()))
+        menu.deleteLater()
+        if choice in choices:
+            mode, left, right = choices[choice]
+            if left in QApplication.screens() and right in QApplication.screens():
+                self.show_dual(mode, left, right)
+
+    def show_dual(self, mode, left, right):
+        if self.screen_mode == "list":
+            self.expand(None)
+        if not self.dual_screens:
+            self.saved_geometry = self.saveGeometry()
+            self.saved_camera = self.view.pitch, self.view.yaw, self.view.zoom
+        if self.left_view is None:
+            self.left_view = LeftView(self)
+            self.left_view.setWindowTitle("VELVYNIL")
+            QShortcut(Qt.Key_Escape, self.left_view, activated=self.leave_dual)
+            QShortcut(Qt.Key_Space, self.left_view, activated=lambda: self.play_visible(self.left_view))
+        self.dual_screens = left, right
+        self.screen_mode = mode
+        self.left_view.place = self.view.place
+        self.left_view.deck = 0 if mode == "pair" else None
+        self.view.deck = 1 if mode == "pair" else None
+        self.left_view.reset()
+        self.view.reset()
+        for window, screen in ((self.left_view, left), (self, right)):
+            window.setScreen(screen)
+            window.move(screen.geometry().topLeft())
+        self.left_view.showFullScreen()
+        self.update_screen()
+
+    def screen_removed(self, screen):
+        if screen in self.dual_screens:
+            self.leave_dual()
+
+    def leave_dual(self):
+        if not self.dual_screens:
+            return
+        self.dual_screens = ()
+        self.left_view.release_drag()
+        self.view.release_drag()
+        self.left_view.hide()
+        self.view.deck = None
+        self.view.pitch, self.view.yaw, self.view.zoom = self.saved_camera
+        self.expand(None)
+        self.restoreGeometry(self.saved_geometry)
         self.view.update()
 
     def arrange(self, value):
@@ -190,7 +286,7 @@ class Window(QWidget):
 
     def resize_list(self):
         h = self.height()
-        if self.screen_mode == "list":
+        if self.screen_mode in ("list", "desk"):
             self.table.setMinimumHeight(42)
             self.table.setMaximumHeight(self.table_max_height)
         else:
@@ -210,10 +306,14 @@ class Window(QWidget):
     def escape(self):
         if self.focus is not None:
             self.solo(None)
+        elif self.dual_screens:
+            self.leave_dual()
         elif self.screen_mode:
             self.expand(None)
 
     def expand(self, mode):
+        if self.dual_screens:
+            self.leave_dual()
         if mode == self.screen_mode:
             mode = None
         self.screen_mode = mode
@@ -222,7 +322,6 @@ class Window(QWidget):
         title = "Вернуться к обычному виду (Esc)" if listing else "Плейлист на весь экран"
         self.list_button.setToolTip(title)
         self.list_button.setAccessibleName(title)
-        self.resize_list()
         self.update_screen()
 
     def update_screen(self):
@@ -231,13 +330,17 @@ class Window(QWidget):
         fullscreen = solo or self.screen_mode is not None
         if fullscreen and not self.isFullScreen():
             self.was_maximized = self.isMaximized()
-        if vinyl:
+        pair = self.screen_mode == "pair"
+        desk = self.screen_mode == "desk"
+        self.scale.setEnabled(not desk)
+        self.resize_list()
+        if vinyl or pair:
             self.layout().setContentsMargins(0, 0, 0, 0)
         else:
             self.layout().setContentsMargins(self.normal_margins)
-        self.top.setVisible(not solo and not vinyl)
-        self.bottom.setVisible(not solo and not vinyl)
-        self.view.setVisible(solo or self.screen_mode != "list")
+        self.top.setVisible(not solo and not vinyl and not pair)
+        self.bottom.setVisible(not solo and not vinyl and not pair)
+        self.view.setVisible(solo or self.screen_mode not in ("list", "desk"))
         self.exit_vinyl.setVisible(vinyl)
         self.solo_bar.setVisible(solo)
         if fullscreen:
@@ -248,6 +351,8 @@ class Window(QWidget):
             self.showNormal()
 
     def solo(self, i):
+        if self.dual_screens:
+            self.leave_dual()
         if i is not None:
             if not self.auto:
                 self.restore = self.mixer.cross
@@ -255,11 +360,13 @@ class Window(QWidget):
         elif self.restore is not None:
             self.command("fade", value=self.restore)
             self.restore = None
-        self.focus = i
+        self.focus = self.view.deck = i
         self.update_screen()
         self.view.reset()
 
-    def manual(self):
+    def manual(self, ending=False):
+        if not ending:
+            self.changes = [None, None]
         if self.auto:
             self.auto = False
             self.command("cancel")
@@ -312,6 +419,7 @@ class Window(QWidget):
             self.manual()
             self.toggle.setChecked(False)
             return
+        self.changes = [None, None]
         self.auto = True
         self.order.setEnabled(False)
         self.cancel_loading()
@@ -399,7 +507,14 @@ class Window(QWidget):
             track.info = (f"{audio.bpm:g} BPM", clock(audio.duration))
             self.command("load", i, audio)
             if action == "queue":
-                m.queue(1-i)
+                change = self.changes[i]
+                now = monotonic()
+                remaining = CYCLE-min(HALF, change.elapsed(now)) if change else 0
+                m.queue(1-i, remaining)
+                if change:
+                    active = m.decks[1-i]
+                    available = (m.plan.start-active.pos)/max(1., active.speed)
+                    change.prepare(now, available, audio.cue if m.plan.bars else 0)
                 if self.stream:
                     self.stream.send("plan", 1-i, m.plan)
                 bars = m.plan.bars
@@ -412,21 +527,32 @@ class Window(QWidget):
         if self.auto:
             if m.finished is not None:
                 self.side, m.finished = m.finished, None
-                self.advance(1-self.side, "queue")
+                old = 1-self.side
+                self.changes[old] = Change(m.decks[old], monotonic())
+                self.advance(old, "queue")
             elif not any(self.pending) and not m.plan:
                 d = m.decks[self.side]
                 if not d.play and d.pos >= d.duration:
-                    self.manual()
+                    self.changes[self.side] = Change(d, monotonic())
+                    self.manual(ending=True)
+        now = monotonic()
+        for i, d in enumerate(m.decks):
+            change = self.changes[i]
+            if change and d.play:
+                self.changes[i] = change = None
+            self.records[i] = change.sample(d, now) if change else resting(d)
         if self.focus is None:
             sync(self.cross, m.cross*1000)
             for panel in self.panels:
                 panel.refresh()
         else:
             self.solo_play.setText("Ⅱ" if m.decks[self.focus].play else "▶")
-        pose = (m.cross, *[(id(d.audio), d.pos, d.speed, d.level, tuple(d.knobs), round(d.meter, 3))
+        pose = (*self.records, m.cross, *[(id(d.audio), d.pos, d.speed, d.level, tuple(d.knobs), round(d.meter, 3))
                            for d in m.decks])
         if getattr(self, "pose", None) != pose:
             self.view.update()
+            if self.dual_screens:
+                self.left_view.update()
             self.pose = pose
 
     def demo(self):
@@ -540,6 +666,8 @@ class Window(QWidget):
 
     def closeEvent(self, event):
         self.timer.stop()
+        if self.left_view is not None:
+            self.left_view.hide()
         if self.stream is not None:
             self.stream.close()
         self.reader.shutdown(wait=False, cancel_futures=True)
