@@ -1,5 +1,7 @@
 # VELVYNIL
 
+**[v1.0.0-beta.1](https://github.com/Hashmaster82/VELVYNIL/releases/tag/v1.0.0-beta.1)** · Первая публичная бета-версия для Windows
+
 Две виниловые деки и микшер на рабочем столе Windows. Сводите MP3 вручную, включите автосведение или разверните одну деку на весь экран. Удержите пластинку мышью, чтобы услышать, как замедляется звук. Поверните её назад и отпустите, чтобы продолжить с выбранного места.
 
 ![VELVYNIL в режиме «Ночной клуб» с демосетом и включённым автосведением](VELVYNIL.png)
@@ -8,7 +10,7 @@
 
 ## Запуск в Windows
 
-Скачайте [ZIP с исходниками](https://github.com/Hashmaster82/VELVYNIL/archive/refs/heads/main.zip), распакуйте его и откройте PowerShell в папке с файлом `start.py`. Понадобятся 64-разрядный Python 3.11, OpenGL 3.3 и стереовыход.
+Скачайте [ZIP с исходниками](https://github.com/Hashmaster82/VELVYNIL/archive/refs/tags/v1.0.0-beta.1.zip), распакуйте его и откройте PowerShell в папке с файлом `start.py`. Понадобятся 64-разрядный Python 3.11, OpenGL 3.3 и стереовыход.
 
 ```powershell
 python -m venv .venv

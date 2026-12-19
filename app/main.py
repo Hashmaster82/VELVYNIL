@@ -10,7 +10,7 @@ from PySide6.QtGui import QIcon, QImage, QPixmap, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHeaderView,
     QLabel, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import music
+from . import VERSION, music
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
 from .view import View
@@ -44,7 +44,7 @@ def play_order(library, current, shuffle):
 class Window(QWidget):
     def __init__(self, sound=True):
         super().__init__()
-        self.setWindowTitle("VELVYNIL")
+        self.setWindowTitle(f"VELVYNIL {VERSION}")
         self.resize(1280, 800)
         self.setAcceptDrops(True)
         self.mixer = Mixer()
@@ -497,6 +497,7 @@ def application():
     fmt.setSamples(4)
     QSurfaceFormat.setDefaultFormat(fmt)
     app = QApplication(sys.argv)
+    app.setApplicationVersion(VERSION)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     return app
