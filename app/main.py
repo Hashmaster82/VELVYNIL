@@ -932,6 +932,7 @@ def application():
     QSurfaceFormat.setDefaultFormat(fmt)
     app = QApplication(sys.argv)
     app.setApplicationVersion(VERSION)
+    app.setWindowIcon(QIcon(str(Path(__file__).parent/"assets"/"velvynil.ico")))
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     return app

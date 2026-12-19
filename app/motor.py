@@ -12,6 +12,28 @@ def clamp(x, low=0, high=1):
     return max(low, min(high, x))
 
 
+def smooth(t):
+    t = np.clip(t, 0., 1.)
+    return t*t*(3-2*t)
+
+
+def blend(plan, f):
+    """Кривые низа, середины и верха. Все три привязаны к долям записи."""
+    # Сначала впускаем тарелки, затем удерживаем оба рисунка перкуссии.
+    # Середина меняется вокруг выбранной границы фразы.
+    high = .5*(smooth(f*3)+smooth(f*3-2))
+    width = min(plan.mid_span, 2*min(plan.swap, 1-plan.swap))
+    mid = smooth(.5+(f-plan.swap)/width)
+    if plan.clash:
+        # Тихий подвод до обмена и такой же хвост после него.
+        mid = .84*mid + .16*smooth(f)
+    # Передать низ до атаки бочки, пока предыдущая уже затихла.
+    low = smooth((f-plan.swap)*8*plan.bars+1.1)
+    top, body = high*(math.pi/2), mid*(math.pi/2)
+    return ((1-low, np.cos(body), np.cos(top)),
+            (low, np.sin(body), np.sin(top)))
+
+
 class Deck:
     def __init__(self):
         self.level = .86
@@ -33,7 +55,7 @@ class Deck:
         self.target = None
         self.speed = self.bass = 1.
         self.elapsed = self.recovery = 0.
-        self.memory = np.zeros((4, 1, 2))
+        self.memory = np.zeros((5, 1, 2))
 
     @property
     def duration(self):
@@ -51,7 +73,7 @@ class Deck:
         self.recovery = seconds
         self.returning = seconds > 0 and self.speed != 1
 
-    def process(self, n, rate, bass_curve=None):
+    def process(self, n, rate, bands=None):
         self.meter *= .85
         self.monitor = None
         if self.returning:
@@ -105,10 +127,21 @@ class Deck:
         def eq(x):
             return 10**(x*(1.2 if x < 0 else .45))
         lo, body = low(y, 180, 0), low(y, 3200, 1)
-        if bass_curve is not None:
-            self.bass = float(bass_curve[-1])
-        low_gain = self.bass if bass_curve is None else bass_curve[:, None]
-        y = lo*(eq(bass)*low_gain)+(body-lo)*eq(mid)+(y-body)*eq(high)
+        if bands is None:
+            y = lo*eq(bass)+(body-lo)*eq(mid)+(y-body)*eq(high)
+        else:
+            low_gain, mid_gain, high_gain = (curve[:, None] for curve in bands)
+            self.bass = float(low_gain[-1, 0])
+            # Ещё один полюс на канале с убранным басом подавляет остаток
+            # второй бочки. При единичных коэффициентах полосы дают исходный звук.
+            middle = body-lo
+            middle -= low(middle, 180, 4)*(1-low_gain)
+            # Нормируем ВЧ на частоте Найквиста, иначе при низкой частоте
+            # дискретизации тарелки почти полностью остаются в средней полосе.
+            scale = .5*(1+math.exp(2*math.pi*3200/rate))
+            top = mid_gain+scale*(high_gain-mid_gain)
+            y = (lo*eq(bass)*low_gain + middle*eq(mid)*mid_gain
+                 + (y-body)*eq(high)*top)
         if filt < 0:
             y = low(y, 20000*200**filt, 2)
         elif filt > 0:
@@ -123,6 +156,8 @@ class Deck:
         if hiss or crackle:
             noise = self.rng.standard_normal(n)
             noise *= hiss+crackle*(self.rng.random(n)<3/rate)
+            if bands is not None:
+                noise *= bands[2]
             y += (noise*np.minimum(1,abs(v)))[:,None]
         self.monitor = y
         y = y*self.level
@@ -197,23 +232,18 @@ class Mixer:
             b.play = True
         elapsed = a.pos-m.start+np.arange(1, n+1)*a.speed/self.rate
         f = np.clip(elapsed/max(m.length, 1/self.rate), 0., 1.)
-        angle = f*f*(3-2*f)*(math.pi/2)
-        self.cross = float(i+(1-2*i)*angle[-1]*2/math.pi)
-        outgoing, incoming = np.cos(angle), np.sin(angle)
-        bass_a = bass_b = None
+        progress = smooth(f)
+        self.cross = float(i+(1-2*i)*progress[-1])
         if m.bars:
-            # Завершаем обмен до первой бочки новой фразы. Компенсируем
-            # ослабление единственного источника баса в середине кроссфейда.
-            beat = m.length/(4*m.bars)
-            t = np.clip((elapsed-m.length/2)/beat*2+1.1, 0., 1.)
-            swap = t*t*(3-2*t)
-            bass_a = (1-swap)/np.maximum(.7, outgoing)
-            bass_b = swap/np.maximum(.7, incoming)
+            curves = blend(m, f)
+        else:
+            angle = progress*(math.pi/2)
+            gains = np.cos(angle), np.sin(angle)
         out = np.zeros((n, 2), dtype="float32")
-        for deck, gain, bass in ((a, outgoing, bass_a), (b, incoming, bass_b)):
-            y = deck.process(n, self.rate, bass)
+        for j, deck in enumerate((a, b)):
+            y = deck.process(n, self.rate, curves[j] if m.bars else None)
             if y is not None:
-                out += y*gain[:, None]
+                out += y if m.bars else y*gains[j][:, None]
         if f[-1] >= 1 or a.pos >= a.duration:
             self.cross = self.finished = 1-i
             a.play, a.v = False, 0

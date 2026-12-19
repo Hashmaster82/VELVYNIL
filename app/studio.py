@@ -30,7 +30,7 @@ def preview(first, second, rate, style):
     plan = m.plan
     a.pos = max(0.,plan.start-2)
     a.play, a.v = True,1.
-    length = min(90.,plan.start-a.pos+plan.length+2)
+    length = plan.start-a.pos+plan.length+2
     return np.concatenate([m.render(2048) for _ in range(math.ceil(length*rate/2048))])
 
 

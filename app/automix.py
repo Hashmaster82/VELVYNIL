@@ -40,17 +40,47 @@ class Grid:
     beat: float
     confidence: float
     hits: np.ndarray = field(repr=False)
+    phrase: int | None = None  # Смещение фразы в долях от first.
 
     @property
     def bpm(self):
         return 60/self.beat
 
     def stable(self, start, count):
-        # Каждые два такта должны подтверждаться ударами на сетке.
+        # Допускаем сбивку, если соседние такты подтверждают тот же пульс.
         i = round((start-self.first)/self.beat)
         hits = self.hits[i:i+count]
-        return (i >= 0 and len(hits) == count and self.confidence >= .35
-                and np.all(hits.reshape(-1, 8).sum(axis=1) >= 5))
+        if i < 0 or len(hits) != count or self.confidence < .35:
+            return False
+        pairs = hits.reshape(-1, 8).sum(axis=1)
+        return bool(np.all(pairs >= 5) or
+                    (pairs.min() >= 3 and hits.mean() >= .72
+                     and np.all(pairs[:-1]+pairs[1:] >= 10)))
+
+
+def phrase_offset(g, levels):
+    """Ищем повторяющиеся смены аранжировки, сравнивая соседние такты."""
+    if len(g.hits) < 96:
+        return None
+    times = np.rint((g.first+np.arange(len(g.hits)+1)*g.beat)*FPS).astype(int)
+    # Один случайный провал или всплеск не должен смещать всю фразу.
+    power = levels[times[0]:times[-1], 1:]**2
+    sums = np.vstack((np.zeros(3), np.cumsum(power, axis=0)))
+    beats = sums[np.minimum(times-times[0], len(power))]
+    bars = np.log(beats[4:]-beats[:-4]+1e-4)
+    change = np.linalg.norm(bars[4:]-bars[:-4], axis=1)
+    peaks = signal.find_peaks(change, distance=8, height=max(.45, 2*float(np.median(change))))[0]
+    if len(peaks) < 2:
+        return None
+    for group, minimum in ((32, 2), (16, 3)):
+        offsets = (peaks+4) % group
+        votes = np.bincount(offsets, weights=np.minimum(2, change[peaks]), minlength=group)
+        support = votes + .6*(np.roll(votes, 1)+np.roll(votes, -1))
+        best = int(support.argmax())
+        near = (offsets-best+1) % group <= 2
+        if near.sum() >= minimum and support[best] >= .4*votes.sum():
+            return best
+    return None
 
 
 def grid(bands, offset):
@@ -77,6 +107,13 @@ def grid(bands, offset):
     # и бочка, и малый барабан через долю.
     if period/2 >= lags[0] and np.interp(period/2, lags, score) > .94*score.max():
         period /= 2
+    # На 128 долях даже ошибка в 0,1 кадра смещает фазу на 128 мс.
+    # Уточняем период по повторам целых тактов до построения гистограммы.
+    fine = period + np.arange(-.7, .701, .01)
+    repeats = [k for k in (4, 8, 16, 24, 32) if k*period < len(pulse)*.65]
+    if repeats:
+        periodicity = sum(np.interp(k*fine, np.arange(len(corr)), corr) for k in repeats)
+        period = fine[periodicity.argmax()]
     # Совместная атака низа и середины отличает бочку от баса на слабой доле.
     strength = onset[peaks]+np.minimum(flux[peaks, 0], flux[peaks, 1])
     bins = np.rint(peaks*100/period).astype(int) % 100
@@ -91,7 +128,7 @@ def grid(bands, offset):
             return None
         period, phase = np.polyfit(indices[near], peaks[near], 1, w=strength[near]**.5)
     bpm = 60*FPS/period
-    if abs(bpm-round(bpm)) < .025:
+    if abs(bpm-round(bpm)) < .025 and abs(bpm-round(bpm))*len(pulse)/bpm < .8:
         period = 60*FPS/round(bpm)
         phase = np.average(peaks[near]-indices[near]*period, weights=strength[near])
     aligned = abs(peaks-(phase+indices*period)) <= 2.5
@@ -123,24 +160,36 @@ class Analysis:
     music: MusicMap | None = field(default=None, repr=False)
 
     def dense(self, start, length):
-        # Устойчивый средний регистр у обеих записей мешает длинному наложению.
+        # Две плотные партии требуют более узкого обмена в средней полосе.
         mid = self.levels[round(start*FPS):round((start+length)*FPS), 2]
         return len(mid) and np.median(mid)*self.trim > .07
 
 
 def edge(levels, lo, hi, intro):
-    # При смене темпа длинное окно может захватить соседнюю часть записи.
-    for span in (56*FPS, 18*FPS):
+    # Выбираем самую длинную подтверждённую сетку у края. В коротком
+    # окне соседняя часть с другим темпом не сдвигает фазу вступления.
+    best, longest = None, 0
+    spans = dict.fromkeys(min(hi-lo, seconds*FPS) for seconds in (84, 56, 32, 18))
+    for span in spans:
         first, last = (lo, min(hi, lo+span)) if intro else (max(lo, hi-span), hi)
         g = grid(levels[first:last, 1:], first)
-        if g:
-            start = g.first if intro else g.first+(len(g.hits)-16)*g.beat
-            distance = start-lo/FPS if intro else hi/FPS-start-16*g.beat
-            if distance < 4*g.beat and g.stable(start, 16):
-                return g
-        if hi-lo <= 18*FPS:
+        if not g:
+            continue
+        if best is None:
+            best = g
+        distance = g.first-lo/FPS if intro else hi/FPS-g.first-len(g.hits)*g.beat
+        if distance > (8 if intro else 4)*g.beat or g.hits.mean() < .55:
+            continue
+        for count in (128, 64, 32, 16):
+            start = g.first if intro else g.first+(len(g.hits)-count)*g.beat
+            if count > longest and g.stable(start, count):
+                best, longest = g, count
+                break
+        if longest == 128 or (hi-lo <= span and longest*2 > len(g.hits)):
             break
-    return g
+    if best:
+        best.phrase = phrase_offset(best, levels)
+    return best
 
 
 def analyze(samples, rate, *, rhythm_only=False):
@@ -182,6 +231,10 @@ class Plan:
     active: bool = False
     cue: float = 0.
     ratio: float = 1.  # Секунды входящей записи на секунду уходящей.
+    swap: float = .5  # Доля перехода, на которой меняется бас.
+    mid_span: float = .8  # Ширина обмена средними относительно всего перехода.
+    clash: bool = False
+
 
 def free_transition(a, b, start, length, cue, speed):
     first, second = a.mix.music, b.mix.music
@@ -194,47 +247,80 @@ def free_transition(a, b, start, length, cue, speed):
 def phrase_end(mix):
     """Ближайшая к концу граница фразы или целого такта на сетке аутро."""
     g = mix.outro
-    end = g.first+len(g.hits)*g.beat
-    if abs(end-mix.end) > 2*g.beat:
+    count = len(g.hits)
+    end = g.first+count*g.beat
+    if abs(end-mix.end) > 4*g.beat+mix.fade_out:
         return None
+    # Последний удар в обрезанном файле не гарантирует целую долю после него.
+    if end > len(mix.levels)/FPS+.02:
+        count -= 1
+        end -= g.beat
+    if g.phrase is not None:
+        return end-(count-g.phrase) % 16*g.beat
     intro = mix.intro
     if intro and abs(g.beat-intro.beat) < .001:
         # Сохраняем счёт тактов, но фазу берём у последних ударов.
-        count = round((end-intro.first)/g.beat)
+        from_intro = round((end-intro.first)/g.beat)
         for group in (16, 4):
-            extra = count % group
+            extra = from_intro % group
             if mix.end-end+extra*g.beat < 4*g.beat:
                 return end-extra*g.beat
     return end
 
 
+def bass_swap(a, b, start, cue, beat, ratio):
+    """Предпочитаем границу фраз, где первый бас уходит, а второй вступает."""
+    def energy(m, t, step):
+        edges = np.rint((t+np.arange(0, 129, 16)*step)*FPS).astype(int)
+        low = m.levels[:, 1]
+        return np.array([np.mean(low[i:j]**2) for i, j in zip(edges, edges[1:])])
+
+    left, right = energy(a, start, beat), energy(b, cue, beat*ratio)
+    contrast = left/max(left.max(), 1e-6)-right/max(right.max(), 1e-6)
+    # Без явного выигрыша сохраняем симметричный обмен через 16 тактов.
+    score = np.cumsum(contrast)[[1, 3, 5]] + [0, .65, 0]
+    return (.25, .5, .75)[score.argmax()]
+
+
 def transition(a, b, pos, speed, reserve=0, style=0):
     x, y = a.mix.outro, b.mix.intro
     end = phrase_end(a.mix) if x else None
-    if end and y and y.first-b.mix.start < 4*y.beat:
+    if end and y and y.first-b.mix.start < 8*y.beat+b.mix.fade_in:
         # Разметка вдвое быстрее или медленнее также может совпадать по тактам.
         for factor in (1, .5, 2):
             ratio = y.beat/x.beat*factor
             pitch = ratio*speed
             if not .92 <= pitch <= 1.08:
                 continue
-            for bars in ((16,8,4), (16,8,4), (8,4), (4,), (), ())[style]:
+            for bars in ((32,16,8,4), (32,16,8,4), (16,8,4), (4,), (), ())[style]:
                 count = 4*bars
                 length = count*x.beat
                 start = end-length
                 incoming = length*ratio
                 if (start < pos+reserve or start < a.mix.start+length*.4
-                        or y.first+incoming*1.4 > b.mix.end
-                        or not x.stable(start, count) or not y.stable(y.first, int(count*factor))):
+                        or not x.stable(start, count)):
                     continue
-                if bars > 4 and (abs(pitch-1) > .05 or factor != 1
-                                 or a.mix.dense(start, length) and b.mix.dense(y.first, incoming)):
+                if bars > 4 and (abs(pitch-1) > .05 or factor != 1):
+                    continue
+                if bars == 32 and (abs(pitch-1) > .035 or length > .5*(end-a.mix.start)):
+                    continue
+                cue = y.first
+                if y.phrase and y.phrase <= 16 and bars >= 8:
+                    shifted = y.first+y.phrase*y.beat
+                    if y.stable(shifted, count) and shifted+incoming*1.4 <= b.mix.end:
+                        cue = shifted
+                if cue+incoming*1.4 > b.mix.end or not y.stable(cue, int(count*factor)):
                     continue
                 first, second = a.mix.music, b.mix.music
-                if first and second and not compatible(first.section_key(start, length),
-                                                       second.section_key(y.first, incoming), ratio):
-                    continue
-                return Plan(start, length, bars, cue=y.first, ratio=ratio)
+                clash = bool(first and second and not compatible(
+                    first.section_key(start, length), second.section_key(cue, incoming), ratio))
+                dense = a.mix.dense(start, length) and b.mix.dense(cue, incoming)
+                swap = bass_swap(a.mix, b.mix, start, cue, x.beat, ratio) if bars == 32 else .5
+                # При конфликте мелодий оставляем общее время перкуссии,
+                # но быстро меняем ведущую партию у границы фразы.
+                span = min(.25, 2/bars) if clash else .36 if dense else .8
+                return Plan(start, length, bars, cue=cue, ratio=ratio, swap=swap,
+                            mid_span=span, clash=clash)
 
     if style in (4,5):
         length = max(0., min((3 if style == 4 else .12)*speed, a.mix.end-pos, b.duration*.3))

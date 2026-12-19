@@ -21,7 +21,7 @@ def pack(m):
     for name in ("intro", "outro"):
         g = getattr(m, name)
         if g:
-            data[name] = [g.first, g.beat, g.confidence]
+            data[name] = [g.first, g.beat, g.confidence, -1 if g.phrase is None else g.phrase]
             data[name+"hits"] = g.hits
     buf = BytesIO()
     np.savez_compressed(buf, **data)
@@ -32,7 +32,9 @@ def unpack(blob):
     with np.load(BytesIO(blob), allow_pickle=False) as data:
         def grid(name):
             if name in data:
-                return Grid(*map(float, data[name]), data[name+"hits"])
+                first, beat, confidence, phrase = map(float, data[name])
+                return Grid(first, beat, confidence, data[name+"hits"],
+                            None if phrase < 0 else int(phrase))
         k = int(data["tonic"])
         music = MusicMap(data["notes"], None if k < 0 else k)
         start, end, trim, fi, fo, loud = map(float, data["meta"])
@@ -48,7 +50,7 @@ def cached(path, samples, rate):
         HOME.mkdir(parents=True, exist_ok=True)
         stat = path.stat()
         import importlib.util
-        key = (f"3/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
+        key = (f"5/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
                f"{bool(importlib.util.find_spec('pyloudnorm'))}")
         db = sqlite3.connect(HOME/"analysis.db", timeout=1)
         db.execute("CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, stamp TEXT, data BLOB)")
@@ -119,7 +121,7 @@ def smart_order(tracks, current, mood):
             cost = abs(t.energy-target)
             if hasattr(current,"profile"):
                 plan = transition(current.profile,t.profile,0,1)
-                cost += .65*(1-plan.bars/16)
+                cost += .65*(1-plan.bars/32) + .3*plan.clash
                 cost += min(.55, abs((t.bpm or 0)-(current.bpm or 0))/40)
             return cost
         # Сравниваем полные переходы только у ближайших кандидатов.
