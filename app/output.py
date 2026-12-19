@@ -43,7 +43,7 @@ def apply(m, op, i, value):
         m.decks[1-i].play = False
         d.play = True
     elif op == "plan":
-        m.side, m.plan = i, value
+        m.schedule(i, value)
     elif op == "cancel":
         m.cancel()
     elif op == "fade":

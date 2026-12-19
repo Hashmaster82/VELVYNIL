@@ -68,9 +68,7 @@ void main(){
         float d=length(vec2(x*2.35,y));
         float aa=clamp(fwidth(d)*.5,.025,.35);
         float mask=1.-smoothstep(radius-aa,radius+aa,d);
-        float mark=1.-smoothstep(.0015,.0025,abs(phase));
         a=mix(vec3(.012),vec3(.58,.57,.62)+a*.45,mask);
-        a=mix(a,vec3(1.,.48,.12),mark);
     }
     if(kind==2){
         float flare=pow(1.-abs(dot(V,normalize(radial))),7.);
@@ -358,9 +356,9 @@ class Scene:
                 tex.use()
             if group in ("RecordA","RecordB") and name == "Polished nickel":
                 shader["kind"] = 3
-                # Стробоскоп компенсирует 144 из 152 шагов за оборот.
-                # Остаток даёт плавный ход точек в обе стороны без привязки к FPS.
-                shader["rimOffset"] = (144*angle/math.tau) % 1.
+                # Из 152 шагов оставляем 24 за оборот. При 30 кадрах/с
+                # даже с питчем +8 % сдвиг меньше половины шага за кадр.
+                shader["rimOffset"] = (128*angle/math.tau) % 1.
             else:
                 shader["kind"] = -1 if group in leds or name in ("Amber","Signal","Strobe") else (
                     2 if name == "Vinyl" else int(tex is not None))

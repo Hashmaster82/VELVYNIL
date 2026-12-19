@@ -203,7 +203,7 @@ class View(QOpenGLWidget):
             side = self.deck
             if side is None:
                 side = int(self.point(e.position())[0] > 0)
-            self.ui.choose(side, self.ui.library[self.ui.table.currentRow()])
+            self.ui.choose(side, self.ui.displayed[self.ui.table.currentRow()])
             e.acceptProposedAction()
 
 

@@ -17,6 +17,9 @@ QPushButton:hover,QComboBox:hover { background:#343747; }
 QPushButton:checked,QPushButton#primary { background:#ffc28f; color:#211a19; }
 QPushButton#primary:hover { background:#ffdaa8; }
 QPushButton:disabled { color:#818698; }
+QProgressBar { background:#21232e; border:none; border-radius:5px;
+    color:#fff4e9; font-weight:600; }
+QProgressBar::chunk { background:#92502c; border-radius:5px; }
 QTableWidget { border:none; background:#15161d; alternate-background-color:#191b23;
     selection-background-color:#32374b; outline:none; }
 QSlider::groove:horizontal { height:4px; border-radius:2px; background:#414554; }

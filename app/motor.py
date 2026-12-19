@@ -5,7 +5,7 @@ from threading import RLock
 import numpy as np
 from scipy.signal import lfilter
 
-from .music import transition
+from .automix import transition
 
 
 def clamp(x, low=0, high=1):
@@ -24,6 +24,7 @@ class Deck:
         self.play = self.held = self.returning = False
         self.target = None
         self.speed = self.bass = 1.
+        self.elapsed = self.recovery = 0.
         self.memory = np.zeros((4, 1, 2))
 
     @property
@@ -37,12 +38,18 @@ class Deck:
         self.held = False
         self.play = bool(self.audio)
 
-    def process(self, n, rate):
+    def recover(self, seconds):
+        self.initial_speed, self.elapsed = self.speed, 0.
+        self.recovery = seconds
+        self.returning = seconds > 0 and self.speed != 1
+
+    def process(self, n, rate, bass_curve=None):
         self.meter *= .85
         if self.returning:
-            self.speed = 1+(self.speed-1)*math.exp(-n/(rate*2))
-            if abs(self.speed-1) < .00001:
-                self.speed, self.returning = 1, False
+            self.elapsed += n/rate
+            t = min(1., self.elapsed/self.recovery)
+            self.speed = 1+(self.initial_speed-1)*(1-t)**2*(1+2*t)
+            self.returning = t < 1
         drag = self.held and self.target is not None
         stop = self.held or not self.play
         target = clamp((self.target-self.pos)*70, -15, 15) if drag else 0 if stop else self.speed
@@ -76,7 +83,10 @@ class Deck:
         def eq(x):
             return 10**(x*(1.2 if x < 0 else .45))
         lo, body = low(y, 180, 0), low(y, 3200, 1)
-        y = lo*(eq(bass)*self.bass)+(body-lo)*eq(mid)+(y-body)*eq(high)
+        if bass_curve is not None:
+            self.bass = float(bass_curve[-1])
+        low_gain = self.bass if bass_curve is None else bass_curve[:, None]
+        y = lo*(eq(bass)*low_gain)+(body-lo)*eq(mid)+(y-body)*eq(high)
         if filt < 0:
             y = low(y, 20000*200**filt, 2)
         elif filt > 0:
@@ -120,43 +130,86 @@ class Mixer:
             deck.bass, deck.returning = 1, False
 
     def queue(self, i, reserve=0):
-        self.side = i
         a, b = self.decks[i], self.decks[1-i]
-        self.plan = transition(a.audio, b.audio, a.pos, 1 if a.returning else a.speed, reserve)
+        speed = 1 if a.returning else a.speed
+        plan = transition(a.audio, b.audio, a.pos, speed, reserve*max(1., a.speed))
+        self.schedule(i, plan)
 
-    def automate(self):
+    def schedule(self, i, plan):
+        self.side, self.plan = i, plan
+        a = self.decks[i]
+        # На короткой записи возврат питча должен завершиться до новой фразы.
+        available = (plan.start-a.pos)/max(1., a.speed)
+        if a.returning and available < a.recovery-a.elapsed:
+            a.recover(available)
+
+    def automate(self, n):
         m = self.plan
         i = self.side
         a, b = self.decks[i], self.decks[1-i]
-        if a.pos < min(m.start, a.duration):
+        if a.pos+n*a.speed/self.rate < min(m.start, a.duration):
             return
         if not m.active:
             a.returning = False
-            b.pos = b.audio.cue if m.bars else 0
-            b.play = m.active = True
-            b.speed = b.v = clamp(a.audio.bpm*a.speed/b.audio.bpm, .92, 1.08) if m.bars else 1
-        f = clamp((a.pos-m.start)/max(m.length, .001))
-        self.cross = i+(1-2*i)*f*f*(3-2*f)
+            if m.bars:
+                a.v = a.speed
+            b.speed = b.v = clamp(m.ratio*a.speed, .92, 1.08) if m.bars else 1.
+            # Запуск может попасть в середину блока. У обеих дек один отсчёт времени.
+            b.pos = m.cue+(a.pos-m.start)*b.speed/a.speed
+            m.active = True
+            b.play = not m.separate
+            if m.separate:
+                b.pos = m.cue
+                b.v = 0.
+        elapsed = a.pos-m.start+np.arange(1, n+1)*a.speed/self.rate
+        f = np.clip(elapsed/max(m.length, 1/self.rate), 0., 1.)
+        angle = f*f*(3-2*f)*(math.pi/2)
+        self.cross = float(i+(1-2*i)*angle[-1]*2/math.pi)
+        outgoing, incoming = np.cos(angle), np.sin(angle)
+        skip = 0
+        if m.separate:
+            outgoing = np.cos(np.minimum(f, .5)*math.pi)
+            incoming = np.sin(np.maximum(f-.5, 0.)*math.pi)
+            outgoing[f >= .5] = 0.
+            self.cross = float(i+(1-2*i)*f[-1])
+            skip = int(np.searchsorted(f, .5))
+            if skip < n:
+                b.play, b.v = True, b.speed
+        bass_a = bass_b = None
         if m.bars:
-            swap = clamp((f-.46)/.08)
-            a.bass, b.bass = 1-.96*swap, .04+.96*swap
-        if f >= 1 or a.pos >= a.duration:
+            # Завершаем обмен до первой бочки новой фразы. Компенсируем
+            # ослабление единственного источника баса в середине кроссфейда.
+            beat = m.length/(4*m.bars)
+            t = np.clip((elapsed-m.length/2)/beat*2+1.1, 0., 1.)
+            swap = t*t*(3-2*t)
+            bass_a = (1-swap)/np.maximum(.7, outgoing)
+            bass_b = swap/np.maximum(.7, incoming)
+        out = np.zeros((n, 2), dtype="float32")
+        for deck, gain, bass, offset in ((a, outgoing, bass_a, 0), (b, incoming, bass_b, skip)):
+            if offset == n:
+                continue
+            y = deck.process(n-offset, self.rate, bass)
+            if y is not None:
+                out[offset:] += y*gain[offset:, None]
+        if f[-1] >= 1 or a.pos >= a.duration:
             self.cross = self.finished = 1-i
             a.play, a.v = False, 0
             a.bass = b.bass = 1
-            b.returning = True
+            if m.bars:
+                b.recover(8*m.length*m.ratio/m.bars)
             self.plan = None
+        return out
 
     def render(self, n):
         with self.lock:
-            if self.plan:
-                self.automate()
-            balance = self._balance(n)
-            out = np.zeros((n, 2), dtype="float32")
-            for i, deck in enumerate(self.decks):
-                y = deck.process(n, self.rate)
-                if y is not None:
-                    out += y*np.cos((balance-i)*math.pi/2)
+            out = self.automate(n) if self.plan else None
+            if out is None:
+                balance = self._balance(n)
+                out = np.zeros((n, 2), dtype="float32")
+                for i, deck in enumerate(self.decks):
+                    y = deck.process(n, self.rate)
+                    if y is not None:
+                        out += y*np.cos((balance-i)*math.pi/2)
             out *= self.volume
             return np.clip(out, -1, 1)
 
