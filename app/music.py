@@ -35,10 +35,10 @@ def stored_path(source, folder):
 
 
 def save(path, tracks, shuffle):
-    if path.suffix.lower() != ".spindeck" or not tracks:
-        raise ValueError("Нужны непустой список и расширение .spindeck")
+    if path.suffix.lower() != ".velvynil" or not tracks:
+        raise ValueError("Нужны непустой список и расширение .velvynil")
     entries = [stored_path(t.path, path.parent) for t in tracks]
-    data = json.dumps(dict(format="SpinDeck/2", tracks=entries,
+    data = json.dumps(dict(format="VELVYNIL/2", tracks=entries,
                            order="random" if shuffle else "ordered"),
                       ensure_ascii=False, indent=2).encode()
     if len(data) > MAX_HEADER:
@@ -57,7 +57,7 @@ class LegacyPlaylist(ValueError):
 
 
 def unpack(path, extract_to=None):
-    invalid = ValueError("Некорректный плейлист SpinDeck")
+    invalid = ValueError("Некорректный плейлист VELVYNIL")
     with path.open("rb") as src:
         size = os.fstat(src.fileno()).st_size
         n = int.from_bytes(src.read(4), "little")
@@ -68,7 +68,8 @@ def unpack(path, extract_to=None):
             src.seek(0)
             n = size
         obj = json.loads(src.read(n).decode("utf-8-sig"))
-        if (not isinstance(obj, dict) or obj.get("format") != ("SpinDeck/1" if legacy else "SpinDeck/2")
+        formats = ("SpinDeck/1",) if legacy else ("VELVYNIL/2", "SpinDeck/2")
+        if (not isinstance(obj, dict) or obj.get("format") not in formats
                 or obj.get("order") not in ("random", "ordered")
                 or not isinstance(obj.get("tracks"), list) or not obj["tracks"]):
             raise invalid
@@ -100,7 +101,7 @@ def unpack(path, extract_to=None):
 
 def extract_tracks(src, entries, folder):
     # Отдельный каталог и порядковые номера защищают от совпадений имён.
-    dest = Path(mkdtemp(prefix="SpinDeck-", dir=folder))
+    dest = Path(mkdtemp(prefix="VELVYNIL-", dir=folder))
     tracks = []
     for index, item in enumerate(entries, 1):
         stem = re.sub(r'[^\w .()-]', "_", Path(item["name"]).stem)[:80]
@@ -110,7 +111,7 @@ def extract_tracks(src, entries, folder):
             while remaining:
                 block = src.read(min(remaining, 1024*1024))
                 if not block:
-                    raise ValueError("Неполный файл SpinDeck")
+                    raise ValueError("Неполный файл VELVYNIL")
                 out.write(block)
                 remaining -= len(block)
         tracks.append(Track.read(target))

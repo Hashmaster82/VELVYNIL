@@ -185,7 +185,7 @@ class Scene:
         return tex
 
     def read_model(self):
-        with (ASSETS/"spindeck.glb").open("rb") as f:
+        with (ASSETS/"velvynil.glb").open("rb") as f:
             f.seek(12)
             size, _ = struct.unpack("<II", f.read(8))
             g = json.loads(f.read(size))

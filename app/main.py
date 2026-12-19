@@ -1,4 +1,4 @@
-"""Главное окно SpinDeck и управление очередью."""
+"""Главное окно VELVYNIL и управление очередью."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -16,7 +16,7 @@ from .output import AudioOutput, apply, shared_audio
 from .view import View
 from .widgets import STYLE, Panel, button, clock, line, slider, sync
 
-LAYOUT = Path(__file__).resolve().parents[1]/".spindeck-layout"
+LAYOUT = Path(__file__).resolve().parents[1]/".velvynil-layout"
 
 
 def thumbnail(cover):
@@ -44,7 +44,7 @@ def play_order(library, current, shuffle):
 class Window(QWidget):
     def __init__(self, sound=True):
         super().__init__()
-        self.setWindowTitle("SpinDeck")
+        self.setWindowTitle("VELVYNIL")
         self.resize(1280, 800)
         self.setAcceptDrops(True)
         self.mixer = Mixer()
@@ -74,13 +74,14 @@ class Window(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 8, 12, 8)
         self.view = View(self)
-        logo = QLabel("SPINDECK")
+        logo = QLabel("VELVYNIL")
         logo.setObjectName("logo")
         place = QComboBox()
         place.addItems(["Ночной клуб", "Крыша города", "Орбитальная станция"])
         place.currentIndexChanged.connect(self.world)
         try:
-            layout = clamp(int(LAYOUT.read_text()), -50, 50)
+            settings = LAYOUT if LAYOUT.exists() else LAYOUT.with_name(".spindeck-layout")
+            layout = clamp(int(settings.read_text()), -50, 50)
         except (ValueError, OSError):
             layout = 0
         self.scale = slider(-50, 50, layout, self.arrange, "Вертушки / треклист")
@@ -417,7 +418,7 @@ class Window(QWidget):
             self.table.cellWidget(row, 4+i).setChecked(bool(audio and audio.track is t))
 
     def save(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить плейлист", "Музыка.spindeck", "SpinDeck (*.spindeck)")
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить плейлист", "Музыка.velvynil", "VELVYNIL (*.velvynil)")
         if path:
             try:
                 music.save(Path(path), self.library, self.order.currentIndex())
@@ -426,7 +427,7 @@ class Window(QWidget):
 
     def open_files(self, playlist):
         if playlist:
-            path, _ = QFileDialog.getOpenFileName(self, "Загрузить плейлист", "", "SpinDeck (*.spindeck)")
+            path, _ = QFileDialog.getOpenFileName(self, "Загрузить плейлист", "", "VELVYNIL (*.velvynil *.spindeck)")
             paths = [path] if path else []
         else:
             paths, _ = QFileDialog.getOpenFileNames(self, "Добавить MP3", "", "Музыка (*.mp3)")
@@ -436,7 +437,7 @@ class Window(QWidget):
         if not paths:
             return
         try:
-            if any(p.suffix.lower() == ".spindeck" for p in paths):
+            if any(p.suffix.lower() in (".velvynil", ".spindeck") for p in paths):
                 if len(paths) != 1:
                     raise ValueError("Откройте один плейлист отдельно от MP3")
                 if self.auto or any(not t.demo for t in self.library):

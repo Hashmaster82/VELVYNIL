@@ -3,11 +3,12 @@
 !/app/
 !/LICENSE
 !/README.md
-!/SpinDeck.cmd
-!/SpinDeck.png
+!/VELVYNIL.cmd
+!/VELVYNIL.png
 !/requirements.txt
 !/start.py
 __pycache__/
 *.py[cod]
 .env*
+*.velvynil
 *.spindeck
