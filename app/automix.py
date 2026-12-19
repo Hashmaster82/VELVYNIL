@@ -5,7 +5,7 @@ import numpy as np
 from scipy import signal
 from scipy.ndimage import gaussian_filter1d
 
-from .harmony import STEP, MusicMap, analyze_music, compatible
+from .harmony import MusicMap, analyze_music, compatible
 
 
 FPS = 100  # Шаг огибающих, отдельно от частоты дискретизации записи.
@@ -182,31 +182,12 @@ class Plan:
     active: bool = False
     cue: float = 0.
     ratio: float = 1.  # Секунды входящей записи на секунду уходящей.
-    separate: bool = False
-
-
-def voices_overlap(a, b, start, cue, length, ratio):
-    if not a or not b or a.voice is None or b.voice is None or not a.voice.any() or not b.voice.any():
-        return False
-    # Проецируем интервалы голоса с первой деки на временную шкалу второй.
-    slots = np.flatnonzero(a.voice)*STEP
-    for slot in slots[(slots < start+length) & (slots+STEP > start)]:
-        lo = cue+max(0., slot-start)*ratio
-        hi = cue+min(length, slot+STEP-start)*ratio
-        if b.voice[int(lo/STEP):int(np.ceil(hi/STEP))].any():
-            return True
-    return False
-
 
 def free_transition(a, b, start, length, cue, speed):
     first, second = a.mix.music, b.mix.music
     if first and second and length > speed and not compatible(
             first.section_key(start, length), second.section_key(cue, length/speed), 1/speed):
         start, length = start+length-speed, speed
-    if voices_overlap(first, second, start, cue, length, 1/speed):
-        # Закрываем первый канал до открытия второго. Сохраняем начало слова.
-        fade = min(length, .16*speed)
-        return Plan(start+length-fade, fade, cue=cue, separate=True)
     return Plan(start, length, cue=cue)
 
 
@@ -250,8 +231,6 @@ def transition(a, b, pos, speed, reserve=0, style=0):
                                  or a.mix.dense(start, length) and b.mix.dense(y.first, incoming)):
                     continue
                 first, second = a.mix.music, b.mix.music
-                if voices_overlap(first, second, start, y.first, length, ratio):
-                    continue
                 if first and second and not compatible(first.section_key(start, length),
                                                        second.section_key(y.first, incoming), ratio):
                     continue

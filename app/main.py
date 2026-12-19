@@ -649,8 +649,7 @@ class Window(QWidget):
                 if self.stream:
                     self.stream.send("plan", 1-i, m.plan)
                 bars = m.plan.bars
-                mode = "Смена вокала" if m.plan.separate else "Плавный переход"
-                self.mode.setText(f"Переход · {bars} т." if bars else mode)
+                self.mode.setText(f"Переход · {bars} т." if bars else "Плавный переход")
             else:
                 self.mode.clear()
             if action == "start":
@@ -952,7 +951,7 @@ def run():
                 if any(window.pending):
                     QTimer.singleShot(50,verify)
                     return
-                ok = window.stream is not None and all(d.audio and d.audio.mix.music.voice is not None and d.audio.lufs > -100 for d in window.mixer.decks)
+                ok = window.stream is not None and all(d.audio and d.audio.mix.music is not None and d.audio.lufs > -100 for d in window.mixer.decks)
                 if ok and not window.mixer.decks[0].play:
                     window.play(0)
                     QTimer.singleShot(500,verify)

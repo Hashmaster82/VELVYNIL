@@ -8,7 +8,7 @@ import sqlite3
 import numpy as np
 
 from .automix import Analysis, Grid, analyze, transition, FPS
-from .harmony import MusicMap, MODEL
+from .harmony import MusicMap
 
 HOME = Path(os.getenv("LOCALAPPDATA") or Path.home())/"VELVYNIL"
 MOODS = ["Разогрев", "Вечеринка", "Ночной эфир", "Закат"]
@@ -16,7 +16,6 @@ MOODS = ["Разогрев", "Вечеринка", "Ночной эфир", "З�
 
 def pack(m):
     data = dict(levels=m.levels, notes=m.music.notes,
-                voice=[] if m.music.voice is None else m.music.voice,
                 tonic=-1 if m.music.tonic is None else m.music.tonic,
                 meta=[m.start, m.end, m.trim, m.fade_in, m.fade_out, m.lufs])
     for name in ("intro", "outro"):
@@ -34,8 +33,8 @@ def unpack(blob):
         def grid(name):
             if name in data:
                 return Grid(*map(float, data[name]), data[name+"hits"])
-        k, v = int(data["tonic"]), data["voice"]
-        music = MusicMap(data["notes"], v if len(v) else None, None if k < 0 else k)
+        k = int(data["tonic"])
+        music = MusicMap(data["notes"], None if k < 0 else k)
         start, end, trim, fi, fo, loud = map(float, data["meta"])
         m = Analysis(start, end, trim, grid("intro"), grid("outro"), data["levels"], fi, fo, music)
         m.lufs = loud
@@ -49,9 +48,7 @@ def cached(path, samples, rate):
         HOME.mkdir(parents=True, exist_ok=True)
         stat = path.stat()
         import importlib.util
-        key = (f"2/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
-               f"{MODEL.stat().st_mtime_ns if MODEL.exists() else 0}/"
-               f"{bool(importlib.util.find_spec('onnxruntime'))}/"
+        key = (f"3/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
                f"{bool(importlib.util.find_spec('pyloudnorm'))}")
         db = sqlite3.connect(HOME/"analysis.db", timeout=1)
         db.execute("CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, stamp TEXT, data BLOB)")
@@ -97,18 +94,14 @@ def describe(audio):
     step = 8*FPS
     for i in range(0,len(bands),step):
         block = bands[i:i+step]
-        voice = m.music.voice if m.music else None
-        singing = voice is not None and voice[int(i/48):int((i+step)/48)].any()
         if not i:
             label = "вступление"
         elif i+step >= len(bands):
             label = "концовка"
-        elif singing:
-            label = "припев" if block[:,0].mean() > bands[:,0].mean()*1.1 else "куплет"
         elif block[:,1].mean() > 1.6*bands[i-step:i,1].mean()+.01:
             label = "дроп"
         else:
-            label = "инструментал"
+            label = "основная часть"
         if not sections or sections[-1][1]!=label:
             sections.append((i//FPS,label))
     return energy, sections
@@ -126,7 +119,7 @@ def smart_order(tracks, current, mood):
             cost = abs(t.energy-target)
             if hasattr(current,"profile"):
                 plan = transition(current.profile,t.profile,0,1)
-                cost += .65*(1-plan.bars/16)+plan.separate
+                cost += .65*(1-plan.bars/16)
                 cost += min(.55, abs((t.bpm or 0)-(current.bpm or 0))/40)
             return cost
         # Сравниваем полные переходы только у ближайших кандидатов.

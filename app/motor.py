@@ -194,24 +194,12 @@ class Mixer:
             # Запуск может попасть в середину блока. У обеих дек один отсчёт времени.
             b.pos = m.cue+(a.pos-m.start)*b.speed/a.speed
             m.active = True
-            b.play = not m.separate
-            if m.separate:
-                b.pos = m.cue
-                b.v = 0.
+            b.play = True
         elapsed = a.pos-m.start+np.arange(1, n+1)*a.speed/self.rate
         f = np.clip(elapsed/max(m.length, 1/self.rate), 0., 1.)
         angle = f*f*(3-2*f)*(math.pi/2)
         self.cross = float(i+(1-2*i)*angle[-1]*2/math.pi)
         outgoing, incoming = np.cos(angle), np.sin(angle)
-        skip = 0
-        if m.separate:
-            outgoing = np.cos(np.minimum(f, .5)*math.pi)
-            incoming = np.sin(np.maximum(f-.5, 0.)*math.pi)
-            outgoing[f >= .5] = 0.
-            self.cross = float(i+(1-2*i)*f[-1])
-            skip = int(np.searchsorted(f, .5))
-            if skip < n:
-                b.play, b.v = True, b.speed
         bass_a = bass_b = None
         if m.bars:
             # Завершаем обмен до первой бочки новой фразы. Компенсируем
@@ -222,12 +210,10 @@ class Mixer:
             bass_a = (1-swap)/np.maximum(.7, outgoing)
             bass_b = swap/np.maximum(.7, incoming)
         out = np.zeros((n, 2), dtype="float32")
-        for deck, gain, bass, offset in ((a, outgoing, bass_a, 0), (b, incoming, bass_b, skip)):
-            if offset == n:
-                continue
-            y = deck.process(n-offset, self.rate, bass)
+        for deck, gain, bass in ((a, outgoing, bass_a), (b, incoming, bass_b)):
+            y = deck.process(n, self.rate, bass)
             if y is not None:
-                out[offset:] += y*gain[offset:, None]
+                out += y*gain[:, None]
         if f[-1] >= 1 or a.pos >= a.duration:
             self.cross = self.finished = 1-i
             a.play, a.v = False, 0

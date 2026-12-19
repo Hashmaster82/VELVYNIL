@@ -35,8 +35,6 @@ FRAGMENT = """
 in vec3 p,n,radial,localPos;
 uniform float rimOffset;
 uniform sampler2D groove;
-uniform float phaseLight;
-uniform sampler2D environment;
 uniform float rpmMode;
 uniform bool recordPart;
 uniform vec4 shadowA, shadowB;
@@ -62,8 +60,6 @@ void main(){
     a+=light(N,V,vec3(6,3,-3),rightLight*1.4,c);
     vec3 r=reflect(-V,N);
     a+=metal*(.06+c)*pow(abs(r.y),8.);
-    vec2 reflected=clamp(vec2(.5+.43*r.x,.38-.3*r.y),.01,.99);
-    a+=metal*texture(environment,reflected).rgb*.10*(1.+.25*sin(phaseLight+r.x*3.));
     if(rpmMode>.5 && abs(p.z-1.65)<.025 && p.y>.727 && p.y<.745){
         float u = p.x-(p.x<0.?-3.37:3.37);
         if(abs(u+1.51)<.05)a=vec3(1.,.25,.02);
@@ -375,10 +371,7 @@ class Scene:
         time = monotonic()%3600
         self.sky["theme"] = theme
         self.sky["age"] = time
-        shader["phaseLight"] = time*.35
-        shader["environment"] = 2
         shader["groove"] = 1
-        background.use(2)
         background.use()
         aspect = size[0]/size[1]
         width = max(1.9, pair_aspect or aspect)
