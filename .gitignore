@@ -4,7 +4,8 @@
 !/LICENSE
 !/README.md
 !/VELVYNIL.cmd
-!/VELVYNIL.png
+!/renders/
+/VELVYNIL.png
 !/requirements.txt
 !/start.py
 __pycache__/
