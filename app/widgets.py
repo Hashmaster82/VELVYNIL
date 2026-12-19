@@ -39,6 +39,14 @@ def button(text, action, name=""):
     return b
 
 
+def screen_button(title, action):
+    b = button("\ue740", action)
+    b.setStyleSheet("font: 16px 'Segoe MDL2 Assets'; padding: 6px;")
+    b.setToolTip(title)
+    b.setAccessibleName(title)
+    return b
+
+
 def slider(low, high, value, action, title):
     w = QSlider(Qt.Horizontal)
     w.setRange(low, high)

@@ -14,7 +14,7 @@ from . import VERSION, music
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
 from .view import View
-from .widgets import STYLE, Panel, button, clock, line, slider, sync
+from .widgets import STYLE, Panel, button, clock, line, screen_button, slider, sync
 
 LAYOUT = Path(__file__).resolve().parents[1]/".velvynil-layout"
 
@@ -49,6 +49,7 @@ class Window(QWidget):
         self.setAcceptDrops(True)
         self.mixer = Mixer()
         self.focus = self.restore = None
+        self.screen_mode = None
         self.auto = False
         self.library = []
         self.pool = ThreadPoolExecutor(max_workers=2)
@@ -73,6 +74,7 @@ class Window(QWidget):
     def build(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 8, 12, 8)
+        self.normal_margins = root.contentsMargins()
         self.view = View(self)
         logo = QLabel("VELVYNIL")
         logo.setObjectName("logo")
@@ -90,7 +92,16 @@ class Window(QWidget):
         volume = slider(0, 100, 68, lambda v: setattr(self.mixer, "volume", v/100), "Громкость")
         volume.setFixedWidth(100)
         self.top = QWidget()
-        self.top.setLayout(line(logo, place, None, "Винил", self.scale, "Список", "   Громкость", volume,
+        self.vinyl_button = screen_button("Вертушки на весь экран", lambda: self.expand("vinyl"))
+        self.list_button = screen_button("Плейлист на весь экран", lambda: self.expand("list"))
+        self.exit_vinyl = screen_button("Вернуться к обычному виду (Esc)", self.escape)
+        self.exit_vinyl.setText("\ue73f")
+        self.exit_vinyl.setParent(self.view)
+        self.exit_vinyl.move(12, 12)
+        self.exit_vinyl.adjustSize()
+        self.exit_vinyl.hide()
+        self.top.setLayout(line(logo, place, None, self.vinyl_button, "Винил", self.scale,
+                                "Список", self.list_button, "   Громкость", volume,
                                 button("?", self.help)))
         root.addWidget(self.top)
         root.addWidget(self.view, 1)
@@ -127,10 +138,13 @@ class Window(QWidget):
         self.mode.setObjectName("muted")
         self.save_button = button("Сохранить плейлист", self.save)
         self.open_button = button("Загрузить плейлист", lambda: self.open_files(True))
-        col.addLayout(line(self.count, self.order, self.mode, None, self.save_button,
+        self.clear_button = button("Очистить", self.clear_playlist)
+        self.clear_button.setToolTip("Очистить плейлист, оставив треки на деках")
+        col.addLayout(line(self.count, self.order, self.mode, None, self.clear_button, self.save_button,
             self.open_button,
             button("Демосет", self.demo), button("＋ Добавить MP3", lambda: self.open_files(False), "primary")))
         self.table = QTableWidget(0, 6)
+        self.table_max_height = self.table.maximumHeight()
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -146,8 +160,8 @@ class Window(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         for i, width in enumerate([46, 400, 110, 80, 54, 54]):
             self.table.setColumnWidth(i, width)
-        col.addWidget(self.table)
-        QShortcut(Qt.Key_Escape, self, activated=lambda: self.solo(None) if self.focus is not None else None)
+        col.addWidget(self.table, 1)
+        QShortcut(Qt.Key_Escape, self, activated=self.escape)
         QShortcut(Qt.Key_Space, self, activated=lambda: self.play(self.focus if self.focus is not None
                                                               else int(self.mixer.cross > .5)))
         self.arrange(layout)
@@ -159,23 +173,29 @@ class Window(QWidget):
             "Удерживайте винил для торможения. Вращайте и отпустите для продолжения. "
             "Тяните ручки микшера вверх и вниз. Двойной щелчок сбрасывает настройку.\n\n"
             "Тяните фон для поворота камеры, колесо меняет масштаб. "
-            "Выберите деку для полноэкранного просмотра, Esc возвращает к микшеру.\n\n"
+            "Значки у ползунка разворачивают вертушки или список с волнами. Esc — назад.\n\n"
             "Перед автосведением выберите порядок. Изменение темпа, баланса или позиции "
-            "отключает автоматику. Плейлисты включают сами MP3.")
+            "отключает автоматику. Плейлисты хранят пути к MP3.")
 
     def world(self, index):
         self.view.place = index
         self.view.update()
 
     def arrange(self, value):
+        if self.screen_mode == "list":
+            self.expand(None)
         self.view.vinyl = max(0, -value/50)
         self.view.reset()
         self.resize_list()
 
     def resize_list(self):
         h = self.height()
-        self.table.setFixedHeight(round(clamp(h*(.28+self.scale.value()*.0052), 42, max(42,h-430))))
-        compact = self.width() < 1120
+        if self.screen_mode == "list":
+            self.table.setMinimumHeight(42)
+            self.table.setMaximumHeight(self.table_max_height)
+        else:
+            self.table.setFixedHeight(round(clamp(h*(.28+self.scale.value()*.0052), 42, max(42,h-430))))
+        compact = self.width() < 1240
         self.save_button.setText("Сохранить" if compact else "Сохранить плейлист")
         self.open_button.setText("Открыть" if compact else "Загрузить плейлист")
 
@@ -187,9 +207,48 @@ class Window(QWidget):
         if self.stream:
             self.stream.send(op, i, value)
 
+    def escape(self):
+        if self.focus is not None:
+            self.solo(None)
+        elif self.screen_mode:
+            self.expand(None)
+
+    def expand(self, mode):
+        if mode == self.screen_mode:
+            mode = None
+        self.screen_mode = mode
+        listing = mode == "list"
+        self.list_button.setText("\ue73f" if listing else "\ue740")
+        title = "Вернуться к обычному виду (Esc)" if listing else "Плейлист на весь экран"
+        self.list_button.setToolTip(title)
+        self.list_button.setAccessibleName(title)
+        self.resize_list()
+        self.update_screen()
+
+    def update_screen(self):
+        solo = self.focus is not None
+        vinyl = self.screen_mode == "vinyl"
+        fullscreen = solo or self.screen_mode is not None
+        if fullscreen and not self.isFullScreen():
+            self.was_maximized = self.isMaximized()
+        if vinyl:
+            self.layout().setContentsMargins(0, 0, 0, 0)
+        else:
+            self.layout().setContentsMargins(self.normal_margins)
+        self.top.setVisible(not solo and not vinyl)
+        self.bottom.setVisible(not solo and not vinyl)
+        self.view.setVisible(solo or self.screen_mode != "list")
+        self.exit_vinyl.setVisible(vinyl)
+        self.solo_bar.setVisible(solo)
+        if fullscreen:
+            self.showFullScreen()
+        elif self.was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
     def solo(self, i):
         if i is not None:
-            self.was_maximized = self.isMaximized()
             if not self.auto:
                 self.restore = self.mixer.cross
                 self.command("fade", value=i)
@@ -197,15 +256,7 @@ class Window(QWidget):
             self.command("fade", value=self.restore)
             self.restore = None
         self.focus = i
-        self.top.setVisible(i is None)
-        self.bottom.setVisible(i is None)
-        self.solo_bar.setVisible(i is not None)
-        if i is not None:
-            self.showFullScreen()
-        elif self.was_maximized:
-            self.showMaximized()
-        else:
-            self.showNormal()
+        self.update_screen()
         self.view.reset()
 
     def manual(self):
@@ -383,9 +434,25 @@ class Window(QWidget):
             self.library.extend(music.Track.read(p, True) for p in sorted(music.ASSETS.glob("demo*.mp3")))
             self.rows()
 
+    def clear_playlist(self):
+        if QMessageBox.question(self, "Очистить плейлист?",
+                "Автосведение выключится. Треки на деках и файлы на диске останутся.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.replace_playlist([])
+            self.rows()
+
+    def replace_playlist(self, tracks):
+        self.manual()
+        self.cancel_loading()
+        self.remaining = iter(())
+        self.mode.clear()
+        self.library = tracks
+
     def rows(self):
         self.count.setText(f"Фонотека  ·  {len(self.library)}")
         self.save_button.setEnabled(bool(self.library))
+        self.clear_button.setEnabled(bool(self.library))
+        self.toggle.setEnabled(bool(self.library) or self.auto)
         self.table.setRowCount(len(self.library))
         for row, t in enumerate(self.library):
             self.table.setItem(row, 0, QTableWidgetItem(f"  {row+1:02}"))
@@ -453,10 +520,7 @@ class Window(QWidget):
                     if not folder:
                         return
                     tracks, shuffle = music.unpack(paths[0], Path(folder))
-                self.manual()
-                self.cancel_loading()
-                self.mode.clear()
-                self.library = tracks
+                self.replace_playlist(tracks)
                 self.order.setCurrentIndex(int(shuffle))
             else:
                 batch = [music.Track.read(p) for p in paths if p.suffix.lower() == ".mp3"]
