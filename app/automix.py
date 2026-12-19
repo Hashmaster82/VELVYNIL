@@ -227,7 +227,7 @@ def phrase_end(mix):
     return end
 
 
-def transition(a, b, pos, speed, reserve=0):
+def transition(a, b, pos, speed, reserve=0, style=0):
     x, y = a.mix.outro, b.mix.intro
     end = phrase_end(a.mix) if x else None
     if end and y and y.first-b.mix.start < 4*y.beat:
@@ -237,7 +237,7 @@ def transition(a, b, pos, speed, reserve=0):
             pitch = ratio*speed
             if not .92 <= pitch <= 1.08:
                 continue
-            for bars in (16, 8, 4):
+            for bars in ((16,8,4), (16,8,4), (8,4), (4,), (), ())[style]:
                 count = 4*bars
                 length = count*x.beat
                 start = end-length
@@ -257,8 +257,11 @@ def transition(a, b, pos, speed, reserve=0):
                     continue
                 return Plan(start, length, bars, cue=y.first, ratio=ratio)
 
+    if style in (4,5):
+        length = max(0., min((3 if style == 4 else .12)*speed, a.mix.end-pos, b.duration*.3))
+        return free_transition(a,b,max(pos,a.mix.end-length),length,b.mix.start,speed)
     # Не накладываем два несогласованных ритма на несколько секунд.
-    if (end and y and y.first-b.mix.start < 4*y.beat and end-x.beat >= pos
+    if (style != 1 and end and y and y.first-b.mix.start < 4*y.beat and end-x.beat >= pos
             and not a.mix.fade_out and not b.mix.fade_in
             and x.stable(end-16*x.beat, 16) and y.stable(y.first, 16)):
         length = min(.9*min(x.beat, y.beat*speed), a.duration-(end-x.beat))

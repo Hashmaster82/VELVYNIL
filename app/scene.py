@@ -1,4 +1,5 @@
 """Отрисовка экспорта studio/build.py в контексте OpenGL окна Qt."""
+from time import monotonic
 import json
 import math
 import struct
@@ -33,6 +34,10 @@ FRAGMENT = """
 #version 330
 in vec3 p,n,radial,localPos;
 uniform float rimOffset;
+uniform sampler2D groove;
+uniform float phaseLight;
+uniform sampler2D environment;
+uniform float rpmMode;
 uniform bool recordPart;
 uniform vec4 shadowA, shadowB;
 in vec2 tex;
@@ -57,6 +62,13 @@ void main(){
     a+=light(N,V,vec3(6,3,-3),rightLight*1.4,c);
     vec3 r=reflect(-V,N);
     a+=metal*(.06+c)*pow(abs(r.y),8.);
+    vec2 reflected=clamp(vec2(.5+.43*r.x,.38-.3*r.y),.01,.99);
+    a+=metal*texture(environment,reflected).rgb*.10*(1.+.25*sin(phaseLight+r.x*3.));
+    if(rpmMode>.5 && abs(p.z-1.65)<.025 && p.y>.727 && p.y<.745){
+        float u = p.x-(p.x<0.?-3.37:3.37);
+        if(abs(u+1.51)<.05)a=vec3(1.,.25,.02);
+        if(abs(u+1.73)<.05)a=vec3(.10);
+    }
     if(kind==3 && localPos.y<.9){
         // Четыре ряда по 152 метки из studio/build.py.
         float row=(localPos.y-.765)/.0237;
@@ -74,6 +86,8 @@ void main(){
         float flare=pow(1.-abs(dot(V,normalize(radial))),7.);
         float ring=length(radial)*630.;
         float grooves=.78+.22*sin(ring)*(1.-smoothstep(1.,3.,fwidth(ring)));
+        float level = texture(groove,vec2(clamp((1.44-length(radial))/.84,0.,1.),.5)).r;
+        a*=.84+.4*level;
         a=.54*a+vec3(.26,.31,.41)*flare*(.12+c.r*16.)*grooves;
     }
     if(kind==4){
@@ -109,11 +123,92 @@ in vec2 uv;
 uniform sampler2D panorama;
 uniform vec2 scale;
 uniform float side, crop;
+uniform int theme;
+uniform float age;
+float hash(vec2 p){return fract(sin(dot(p,vec2(74.5,123.7)))*25345.34);}
+float noise2(vec2 p){
+    vec2 f=fract(p),i=floor(p);
+    f=f*f*(3.-2.*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),
+               mix(hash(i+vec2(0,1)),hash(i+vec2(1)),f.x),f.y);
+}
 out vec4 color;
 void main(){
     vec2 pos=vec2((uv.x-.5+.5*side)*scale.x, (1.-uv.y)*scale.y);
     vec2 sampleUV=vec2(.5+pos.x,crop+pos.y);
     vec3 scene=texture(panorama,sampleUV).rgb;
+    vec2 q=vec2(pos.x,1.-uv.y);
+    if(theme==3 || theme==6){
+        vec2 pane=vec2(q.x*110.,q.y*9.-age*1.5);
+        pane.y+=hash(vec2(floor(pane.x),1.))*80.;
+        float rain=pow(max(0.,1.-abs(fract(pane.x)-.5)*4.),2.)*pow(fract(pane.y),12.);
+        scene=theme==3 ? scene*vec3(.54,.67,.92) : scene*vec3(1.3,.3,1.25);
+        scene+=rain*vec3(.22,.26,.4);
+        if(theme==3){
+            scene+=vec3(.32,.14,.04)*exp(-length(q-vec2(-.32,.1))*8.);
+            if(abs(fract(q.x*4.+.5)-.5)<.017)scene*=.07;
+        }else{
+            for(int j=0;j<10;j++){
+                float x=hash(vec2(j,3.))-.5;
+                float h=hash(vec2(j,2.))*.36;
+                vec2 d=abs(q-vec2(x,h));
+                scene+=mix(vec3(.08,.4,.91),vec3(.9,.04,.42),float(j%2))*exp(-70.*d.x-10.*d.y);
+            }
+        }
+    }
+    if(theme==4){
+        vec2 cell=q*vec2(162.,4.);
+        float t=hash(floor(cell));
+        vec2 f=fract(cell);
+        scene=mix(vec3(.065,.025,.015),vec3(.68,.37,.19),t*t);
+        if(f.x<.15 || f.y<.08+t*.17)scene*=.16;
+        if(f.y>.92)scene=vec3(.20,.095,.05);
+        scene*=.45+.6*pow(abs(sin(q.x*11.)),4.);
+        if(abs(fract(q.x*6.+.5)-.5)<.02) scene=vec3(.1,.056,.03);
+        if(f.y>.955) scene+=vec3(.36,.15,.04);
+        if(t>.6 && f.y>.64 && f.y<.70)scene+=vec3(.27,.18,.1);
+        vec2 lamp=vec2(abs(q.x)-.3,q.y-.135);
+        float d=length(lamp*vec2(1.9,1.));
+        scene+=vec3(.81,.39,.12)*exp(-9.*d);
+        if(lamp.y<0. && abs(lamp.x)<.001)scene*=.1;
+        if(d<.063 && lamp.y<.003)scene=vec3(.18,.095,.05)+vec3(.4,.23,.12)*pow(d/.063,8.);
+        if(d<.032 && lamp.y>=.003)scene=vec3(1.45,1.1,.62);
+    }
+    if(theme==5){
+        vec2 sky=q+vec2(age*.001,0.);
+        float stars=step(.996,hash(floor(sky*450.)));
+        scene=vec3(.016,.027,.078)+stars*.7+vec3(.08,.08,.18)*exp(-12.*abs(q.y+q.x*.6-.23));
+        vec2 p=(q-vec2(.21,.23))*vec2(1.9,1.);
+        float r=length(p);
+        if(r<.19)scene=vec3(.19,.46,.78)*max(0.,.25-p.x*4.-p.y*2.)*(.81+.15*sin(p.y*113.+sin(p.x*26.+age*.1)));
+        scene+=vec3(.12,.37,.68)*exp(-115.*abs(r-.19));
+    }
+    if(theme==7){
+        vec2 brick=q*vec2(9.,14.);
+        brick.x+=.5*mod(floor(brick.y),2.);
+        vec2 edge=abs(fract(brick)-.5);
+        float mortar=smoothstep(.41,.49,max(edge.x,edge.y));
+        float grain=noise2(q*vec2(135.,340.));
+        scene=vec3(.34,.13,.055)*(.5+.5*hash(floor(brick)))*(.5+.5*grain)*(1.-.72*mortar);
+        if(abs(q.x)<.355 && q.y>.024){
+            vec2 fire=vec2(q.x*2.8,(.40-q.y)*2.7);
+            vec2 f=fire*vec2(7.,2.)-vec2(0.,age*1.7);
+            f.x+=noise2(f*.74)*1.4;
+            float h=noise2(f)*.64+noise2(f*2.1)*.36+noise2(f*5.1)*.22;
+            float flame=1.4*h-fire.y-.45*abs(fire.x)-.15;
+            scene=vec3(.055,.016,.009)+vec3(.41,.087,.008)*exp(-abs(flame)*3.);
+            scene+=vec3(.89,.29,.022)*smoothstep(.02,.15,flame);
+            scene+=vec3(.34,.62,.33)*smoothstep(.18,.53,flame);
+            for(int j=0;j<4;j++){
+                float signX=mod(float(j),2.)*2.-1.;
+                vec2 logPos=vec2(q.x-signX*.13,q.y-.34-.06*float(j/2)+signX*q.x*.22);
+                float wood=length(logPos*vec2(4.8,26.));
+                if(wood<1.)scene=vec3(.28,.072,.015)*grain+vec3(.7,.23,.03)*pow(wood,7.);
+            }
+        }
+        scene+=vec3(.19,.055,.01)*exp(-7.*abs(q.y-.29));
+    }
+    if(theme==8)scene=vec3(.006);
     float fade=1.-smoothstep(.61,1.,sampleUV.y);
     fade*=1.-smoothstep(.16,.72,1.-uv.y);
     color=vec4(mix(vec3(.018,.021,.038),scene,.84*fade),1.);
@@ -196,6 +291,8 @@ class Scene:
             tex = self.texture((ASSETS/name).read_bytes())
             tex.repeat_x = tex.repeat_y = False
             self.backgrounds.append(tex)
+        self.grooves = [self.ctx.texture((480,1),1,bytes(480)) for _ in range(2)]
+        self.waves = [None,None]
         self.covers = [None, None]
         self.images = [None, None]
         self.parts = []
@@ -272,7 +369,16 @@ class Scene:
         ctx.clear()
         ctx.disable(gl.DEPTH_TEST)
         # На двух экранах масштаб общий, даже если у окон разные пропорции.
+        theme = place
+        place = (0,1,2,1,0,2,1,0,2)[theme]
         background = self.backgrounds[place]
+        time = monotonic()%3600
+        self.sky["theme"] = theme
+        self.sky["age"] = time
+        shader["phaseLight"] = time*.35
+        shader["environment"] = 2
+        shader["groove"] = 1
+        background.use(2)
         background.use()
         aspect = size[0]/size[1]
         width = max(1.9, pair_aspect or aspect)
@@ -287,10 +393,18 @@ class Scene:
         shader["eye"] = tuple(eye)
         shader["leftLight"] = [(.29,.42,1), (.4,.55,1), (.21,.65,1)][place]
         shader["rightLight"] = [(1,.20,.54), (1,.55,.23), (.38,.85,1)][place]
+        if theme>=3:
+            tint = [(.88,.5,.20),(.94,.44,.21),(.25,.58,.99),(.95,.11,.5),(1.,.31,.08),(.65,.7,.78)][theme-3]
+            shader["leftLight"] = tuple(k*(1+.12*math.sin(time*.6)) for k in tint)
+            shader["rightLight"] = tint[::-1] if theme in (3,5,6) else tint
         motion = {"Cross": ((mixer.cross-.5)*1.1, 0, 0)}
         leds = {}
         for i, d in enumerate(mixer.decks):
             tag = "AB"[i]
+            peaks = d.audio.peaks if d.audio else None
+            if self.waves[i] is not peaks:
+                self.waves[i] = peaks
+                self.grooves[i].write(np.clip(peaks*255,0,255).astype("u1").tobytes() if peaks is not None else bytes(480))
             record = records[i]
             axis, side = (-3.85, 2.89)[i], 2*i-1
             shader["shadow"+tag] = (
@@ -325,6 +439,12 @@ class Scene:
                 continue
             x, y, z = offset
             dx, dz, angle = motion.get(group, (0, 0, 0))
+            channel = int(root=="DeckB")
+            shader["rpmMode"] = float(mixer.decks[channel].rpm>1)
+            if name=="Vinyl":
+                self.grooves[channel].use(1)
+            if group in ("RecordA","RecordB") and name=="Polished nickel" and records[channel].platter is not None:
+                angle = -math.tau*records[channel].platter/1.8
             model = transform(x+dx, y, z+dz, angle)
             vinyl = group in ("RecordA","RecordB") and name != "Polished nickel"
             shader["recordPart"] = vinyl

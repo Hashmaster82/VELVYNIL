@@ -14,6 +14,7 @@ class View(QOpenGLWidget):
         self.ui = window
         self.deck = None
         self.drag = None
+        self.needle = None
         self.place = 0
         self.vinyl = 0
         self.reset()
@@ -60,6 +61,12 @@ class View(QOpenGLWidget):
             narrow = min(s.geometry().width()/s.geometry().height() for s in self.ui.dual_screens)
             dist = 20
             lens = dist*math.tan(math.radians(16))/max(1.95, 2.94/narrow)
+        if focus is not None and getattr(self.ui,"studio",None) and self.ui.studio.cinema is not None:
+            from time import monotonic
+            t = monotonic()-self.ui.studio.cinema
+            k = max(0.,math.sin(.12*t))**2
+            target += k*(np.array(self.stylus(focus))-target)
+            dist *= 1-.52*k
         sy, cy = math.sin(self.yaw), math.cos(self.yaw)
         cp = math.cos(self.pitch)
         back = np.array([sy*cp, math.sin(self.pitch), cy*cp])
@@ -98,14 +105,29 @@ class View(QOpenGLWidget):
         x, _, z = eye+direction*((height-eye[1])/direction[1])
         return x, z
 
+    def stylus(self,i):
+        radius = 144-84*self.ui.records[i].fraction
+        dist = math.hypot(196,92)
+        a = math.atan2(-92,-196)+math.acos((dist**2+230**2-radius**2)/(460*dist))
+        return (-3.37,3.37)[i]+1.48+2.30*math.cos(a),1.02,-.92-2.30*math.sin(a)
+
     def hit(self, p):
         x, z = self.point(p)
         i = int(x > 0)
         u = x-(-3.37, 3.37)[i]
         if self.panorama or self.deck in (None, i):
-            if not self.ui.records[i].height and math.hypot(u+.48, z) < 1.51:
+            tip, height, depth = self.stylus(i)
+            tx,tz = self.point(p,height)
+            if self.ui.mixer.decks[i].audio and not self.ui.changes[i] and math.hypot(tx-tip,tz-depth)<.15:
+                return i,"needle",0
+            radius = math.hypot(u+.48,z)
+            if not self.ui.records[i].height and 1.51<=radius<=1.62:
+                return i,"rim",0
+            if not self.ui.records[i].height and radius < 1.51:
                 return i, "record", math.atan2(z, u+.48)
             a, b = self.point(p, .74)
+            if abs(b-1.65)<.085 and abs(a-(-3.37,3.37)[i]+1.62)<.22:
+                return i,"rpm",1. if a-(-3.37,3.37)[i]<-1.62 else 1.35
             if math.hypot(a-(-5.38, 1.36)[i], b-1.41) < .21:
                 return i, "play", 0
             if abs(u-1.96) < .17 and abs(z-.67) < .75:
@@ -125,6 +147,16 @@ class View(QOpenGLWidget):
         p = e.position()
         i, kind, k = self.hit(p)
         d = self.ui.mixer.decks[i]
+        self.ui.studio.touch()
+        if kind=="rpm":
+            self.ui.studio.change(i,"rpm",k)
+            return
+        if kind=="rim":
+            self.ui.studio.change(i,"nudge",1.045 if e.button()==Qt.RightButton else .955)
+        if kind=="needle":
+            self.ui.manual()
+            self.needle = (i,d.pos/d.duration,d.play)
+            self.ui.command("play",i,False)
         if kind == "play":
             self.ui.play(i)
             return
@@ -138,6 +170,7 @@ class View(QOpenGLWidget):
 
     def mouseMoveEvent(self, e):
         p = e.position()
+        self.ui.studio.touch()
         if not self.drag:
             _, kind, k = self.hit(p)
             self.setCursor(Qt.OpenHandCursor if kind == "orbit" else Qt.PointingHandCursor)
@@ -151,6 +184,11 @@ class View(QOpenGLWidget):
             self.pitch = clamp(self.pitch+(p.y()-start.y())*.006, .05, math.pi/2 if self.panorama else 1.546)
             self.sync_camera()
             start = p
+        elif kind=="needle":
+            r = math.hypot(x-(-3.85,2.89)[i],z)
+            self.needle = (i,clamp((1.44-r)/.84),self.needle[2])
+        elif kind=="rim":
+            return
         elif kind == "record":
             angle = math.atan2(z, x-(-3.85, 2.89)[i])
             delta = math.remainder(angle-k, math.tau)
@@ -171,6 +209,13 @@ class View(QOpenGLWidget):
         self.release_drag()
 
     def release_drag(self):
+        if self.needle:
+            i,fraction,play = self.needle
+            self.needle = None
+            self.ui.command("seek",i,fraction)
+            self.ui.command("play",i,play)
+        if self.drag and self.drag[1]=="rim":
+            self.ui.command("nudge",self.drag[0],1.)
         if self.drag and self.drag[1] == "record":
             i = self.drag[0]
             self.ui.command("release", i, self.ui.mixer.decks[i].target)

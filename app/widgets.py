@@ -84,12 +84,31 @@ class Wave(QWidget):
         self.ui, self.i = ui, i
         self.setFixedHeight(42)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Перемотка")
+        self.zoom = 1
+        self.drag_region = None
+        self.setToolTip("Перемотка · колесо меняет масштаб")
+
+    def region(self):
+        d = self.ui.mixer.decks[self.i]
+        span = d.duration/self.zoom
+        return clamp(d.pos-span/2,0,d.duration-span),span
+
+    def wheelEvent(self,e):
+        self.zoom = clamp(self.zoom*(2 if e.angleDelta().y()>0 else .5),1,32)
+        self.update()
 
     def mousePressEvent(self, e):
-        self.ui.seek(self.i, clamp(e.position().x()/self.width()))
+        d = self.ui.mixer.decks[self.i]
+        if d.audio:
+            if not self.drag_region:
+                self.drag_region = self.region()
+            start,span = self.drag_region
+            self.ui.seek(self.i,clamp((start+span*e.position().x()/self.width())/d.duration))
 
     mouseMoveEvent = mousePressEvent
+
+    def mouseReleaseEvent(self,e):
+        self.drag_region = None
 
     def paintEvent(self, e):
         d = self.ui.mixer.decks[self.i]
@@ -97,11 +116,25 @@ class Wave(QWidget):
             return
         p = QPainter(self)
         w, h = self.width(), self.height()
-        cursor = d.pos/d.duration*w
+        start,span = self.region()
+        cursor = (d.pos-start)/span*w
+        if self.ui.studio.grid and d.audio.bpm:
+            step = 60/d.audio.bpm
+            first = int((start-d.audio.cue)/step)
+            stride = max(1,round(4*span/(step*w)))
+            for k in range(first, first+int(span/step)+2,stride):
+                x = int((d.audio.cue+k*step-start)*w/span)
+                p.fillRect(x,0,1,h,QColor(180,202,233,110 if k%4==0 else 43))
+        if d.loop:
+            a,b = d.loop
+            p.fillRect(int((a-start)*w/span),0,int((b-a)*w/span),h,QColor(130,235,179,50))
+        if self.zoom>1:
+            p.setPen(Qt.white)
+            p.drawText(5,12,f"×{self.zoom}")
         peaks = d.audio.peaks
         color = QColor(("#ff987c", "#70dfd4")[self.i])
         for x in range(0, w, 3):
-            size = min(h, max(2, int(peaks[x*len(peaks)//w]*h*1.6)))
+            size = min(h, max(2, int(peaks[min(len(peaks)-1,int((start+span*x/w)*len(peaks)/d.duration))]*h*1.6)))
             color.setAlpha(255 if x < cursor else 130)
             p.fillRect(x, (h-size)//2, 2, size, color)
         p.fillRect(int(cursor), 0, 2, h, Qt.white)
@@ -139,7 +172,7 @@ class Panel(QWidget):
         title = d.audio.title if d.audio else "Перетащите трек"
         self.title.setText(self.title.fontMetrics().elidedText(title, Qt.ElideRight, self.title.width()))
         self.title.setToolTip(title)
-        bpm = d.audio.bpm*d.speed if d.audio else 0
+        bpm = d.audio.bpm*d.speed*d.rpm if d.audio else 0
         self.time.setText(f"{clock(d.pos)} / {clock(d.duration)}    {bpm:.1f} BPM")
         self.play.setText("Ⅱ" if d.play else "▶")
         self.tempo.setText(f"{100*(d.speed-1):+.1f}%")

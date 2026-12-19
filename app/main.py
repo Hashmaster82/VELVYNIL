@@ -12,7 +12,8 @@ from PySide6.QtGui import QIcon, QImage, QPixmap, QSurfaceFormat, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHeaderView,
     QLabel, QMenu, QMessageBox, QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import VERSION, music
+from . import VERSION, music, catalog
+from .studio import Studio
 from .change import Change, CYCLE, HALF, resting
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
@@ -46,6 +47,39 @@ def play_order(library, current, order):
     return result
 
 
+class LibraryTable(QTableWidget):
+    def __init__(self, window):
+        super().__init__(0, 6)
+        self.ui = window
+
+    def movable(self, e):
+        return e.source() is self and not self.ui.auto and self.ui.order.currentIndex()==0
+
+    def dragEnterEvent(self,e):
+        if self.movable(e) or e.mimeData().hasUrls():
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self,e):
+        if e.mimeData().hasUrls():
+            self.ui.dropEvent(e)
+        elif self.movable(e):
+            old = self.currentRow()
+            new = self.rowAt(int(e.position().y()))
+            if old>=0:
+                tracks = self.ui.library
+                if new<0:
+                    new = len(tracks)-1
+                tracks.insert(new,tracks.pop(old))
+                self.ui.rows()
+                self.selectRow(new)
+                e.setDropAction(Qt.CopyAction)
+                e.accept()
+
+
 class Window(QWidget):
     def __init__(self, sound=True):
         super().__init__()
@@ -53,7 +87,10 @@ class Window(QWidget):
         self.resize(1280, 800)
         self.setAcceptDrops(True)
         self.mixer = Mixer()
+        self.mood = 0
         self.changes = [None, None]
+        self.platters = [0.,0.]
+        self.frame_time = monotonic()
         self.records = [resting(d) for d in self.mixer.decks]
         self.focus = self.restore = None
         self.screen_mode = None
@@ -73,10 +110,19 @@ class Window(QWidget):
         self.scans = {}
         self.unread = iter(())
         self.build()
+        self.studio = Studio(self)
         self.stream = None
         if sound:
             try:
-                self.stream = AudioOutput(self.mixer)
+                device,phones = self.studio.data.get("device"),self.studio.data.get("phones")
+                if device is None and phones is None:
+                    self.stream = AudioOutput(self.mixer,silent=True) if sound=="check" else AudioOutput(self.mixer)
+                else:
+                    try:
+                        self.stream = AudioOutput(self.mixer,device=device,headphones=phones)
+                    except (RuntimeError,OSError,EOFError):
+                        self.stream = AudioOutput(self.mixer)
+                        self.mode.setText("Выбран системный выход")
             except (RuntimeError, OSError, EOFError) as exc:
                 QMessageBox.warning(self, "Нет звука", str(exc))
         if not self.restore_playlist():
@@ -95,7 +141,8 @@ class Window(QWidget):
         logo = QLabel("VELVYNIL")
         logo.setObjectName("logo")
         place = QComboBox()
-        place.addItems(["Ночной клуб", "Крыша города", "Орбитальная станция"])
+        place.addItems(["Ночной клуб", "Крыша города", "Орбитальная станция",
+                        "Rainy Loft","Listening Bar","Deep Space","Neon Tokyo","Fireplace","Black Studio"])
         place.currentIndexChanged.connect(self.world)
         try:
             settings = LAYOUT if LAYOUT.exists() else LAYOUT.with_name(".spindeck-layout")
@@ -106,7 +153,10 @@ class Window(QWidget):
         self.scale.setFixedWidth(120)
         self.mixer.volume = .68
         volume = slider(0, 100, 68, lambda v: setattr(self.mixer, "volume", v/100), "Громкость")
-        volume.setFixedWidth(100)
+        volume.setFixedWidth(84)
+        self.volume = volume
+        self.options = button("☰",lambda:self.studio.menu())
+        self.options.setToolTip("Студия · F2")
         self.top = QWidget()
         self.vinyl_button = screen_button("Вертушки на весь экран", lambda: self.expand("vinyl"))
         self.list_button = screen_button("Плейлист на весь экран", lambda: self.expand("list"))
@@ -120,7 +170,7 @@ class Window(QWidget):
         self.dual_button.setToolTip("Выбрать раскладку на двух мониторах")
         self.top.setLayout(line(logo, place, self.dual_button, None, self.vinyl_button, "Винил", self.scale,
                                 "Список", self.list_button, "   Громкость", volume,
-                                button("?", self.help)))
+                                self.options, button("?", self.help)))
         root.addWidget(self.top)
         root.addWidget(self.view, 1)
         self.bottom = QWidget()
@@ -150,7 +200,7 @@ class Window(QWidget):
         controls.setStretch(2, 1)
         col.addLayout(controls)
         self.order = QComboBox()
-        self.order.addItems(["По списку", "Случайно (Random)", "По темпу"])
+        self.order.addItems(["По списку", "Случайно (Random)", "По темпу", "Умный DJ"])
         self.order.currentIndexChanged.connect(self.rows)
         self.order.currentIndexChanged.connect(self.order_changed)
         self.count = QLabel()
@@ -162,14 +212,14 @@ class Window(QWidget):
         self.clear_button.setToolTip("Очистить плейлист, оставив треки на деках")
         col.addLayout(line(self.count, self.order, self.mode, None, self.clear_button, self.save_button,
             self.open_button,
-            button("Демосет", self.demo), button("＋ Добавить MP3", lambda: self.open_files(False), "primary")))
+            button("Демосет", self.demo), button("＋ Музыка", lambda: self.open_files(False), "primary")))
         self.tempo_progress = QProgressBar()
         self.tempo_progress.setAlignment(Qt.AlignCenter)
         self.tempo_progress.setFormat("Анализ BPM   ·   %v из %m   ·   %p%")
         self.tempo_progress.setFixedHeight(22)
         self.tempo_progress.hide()
         col.addWidget(self.tempo_progress)
-        self.table = QTableWidget(0, 6)
+        self.table = LibraryTable(self)
         self.table_max_height = self.table.maximumHeight()
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
@@ -177,8 +227,10 @@ class Window(QWidget):
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setDragEnabled(True)
-        self.table.setDragDropMode(QTableWidget.DragOnly)
-        self.table.setIconSize(QSize(32, 32))
+        self.table.setDragDropMode(QTableWidget.DragDrop)
+        self.table.setAcceptDrops(True)
+        self.table.setDefaultDropAction(Qt.CopyAction)
+        self.table.setIconSize(QSize(48, 48))
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(40)
         header = self.table.horizontalHeader()
@@ -193,6 +245,8 @@ class Window(QWidget):
 
     def help(self):
         QMessageBox.information(self, "Как играть",
+            "F2 — студия, запись и настройка звука. F9 — созерцание. Ctrl+F — поиск.\n"
+            "Тяните головку тонарма для переноса иглы. Обод замедляет диск, правая кнопка ускоряет.\n\n"
             "Перетащите трек на пластинку или нажмите A / B. Пробел — пуск и пауза. "
             "Щелчок на волне перематывает трек, CUE возвращает к первой доле.\n\n"
             "Удерживайте винил для торможения. Вращайте и отпустите для продолжения. "
@@ -368,6 +422,9 @@ class Window(QWidget):
             self.showNormal()
 
     def solo(self, i):
+        if i is None:
+            self.studio.cinema = None
+            self.view.unsetCursor()
         if self.dual_screens:
             self.leave_dual()
         if i is not None:
@@ -438,6 +495,7 @@ class Window(QWidget):
             self.toggle.setChecked(False)
             return
         self.changes = [None, None]
+        self.command("reset")
         self.auto = True
         self.order.setEnabled(False)
         self.cancel_loading()
@@ -451,7 +509,13 @@ class Window(QWidget):
         i = int(b.play and (not a.play or self.mixer.cross > .5))
         d = self.mixer.decks[i]
         current = d.audio.track if d.play and d.audio else None
-        self.remaining = iter(play_order(self.library, current, self.order.currentIndex()))
+        if self.order.currentIndex() == music.Order.SMART:
+            ordered = catalog.smart_order(self.library, current, self.mood) if current in self.library else list(self.displayed)
+            if current in self.library:
+                self.show_rows([current,*ordered])
+            self.remaining = iter(ordered)
+        else:
+            self.remaining = iter(play_order(self.library, current, self.order.currentIndex()))
         if current in self.library:
             self.start_auto(i)
         else:
@@ -502,10 +566,14 @@ class Window(QWidget):
         row, future = self.tempo_job
         self.tempo_job = None
         track = self.displayed[row]
-        if track.bpm is not None or future.cancelled():
+        smart = self.order.currentIndex() == music.Order.SMART
+        if (not smart and track.bpm is not None) or future.cancelled():
             return
         try:
-            track.bpm = future.result()
+            result = future.result()
+            if smart:
+                music.annotate(track, result)
+            track.bpm = result.bpm if smart else result
         except Exception as exc:
             track.issue = str(exc)
             track.info = ("Ошибка", "—")
@@ -520,13 +588,14 @@ class Window(QWidget):
             self.collect_tempo()
         for completed, row in self.tempo_rows:
             track = self.displayed[row]
-            if track.bpm is None:
+            smart = self.order.currentIndex() == music.Order.SMART
+            if smart or track.bpm is None:
                 self.tempo_progress.setValue(completed)
                 self.tempo_progress.show()
-                self.tempo_job = row, self.pool.submit(music.read_tempo, track.path)
+                self.tempo_job = row, self.pool.submit(music.profile, track) if smart else self.pool.submit(music.read_tempo, track.path)
                 return
         self.tempo_progress.hide()
-        self.show_rows(play_order(self.library, None, music.Order.TEMPO))
+        self.show_rows(catalog.smart_order(self.library, None, self.mood) if self.order.currentIndex() == music.Order.SMART else play_order(self.library, None, music.Order.TEMPO))
         if self.waiting_tempo:
             self.begin_queue()
 
@@ -564,7 +633,7 @@ class Window(QWidget):
                 track.bpm = audio.bpm
                 self.save_bpm()
             track.title = audio.title
-            track.analysis = audio.mix.music.summary() if audio.mix.music else ""
+            music.annotate(track, audio)
             track.icon = QIcon(QPixmap.fromImage(thumbnail(audio.cover)))
             track.info = (f"{audio.bpm:g} BPM", clock(audio.duration))
             self.command("load", i, audio)
@@ -610,9 +679,29 @@ class Window(QWidget):
                 panel.refresh()
         else:
             self.solo_play.setText("Ⅱ" if m.decks[self.focus].play else "▶")
+        dt, self.frame_time = now-self.frame_time,now
+        for i,d in enumerate(m.decks):
+            r = self.records[i]
+            if not self.changes[i]:
+                if self.stream and d.play and not d.held and not d.loop:
+                    r.spin = clamp(d.pos+d.v*(.02-self.stream.latency),0,d.duration)
+                    r.fraction = r.spin/(d.duration or 1)
+                if d.held and d.play:
+                    self.platters[i] += dt*d.speed*d.rpm
+                else:
+                    self.platters[i] += dt*d.v
+            else:
+                self.platters[i] = r.spin
+            r.platter = self.platters[i]
+        for view in (self.view,self.left_view):
+            if view and view.needle:
+                i,fraction,_ = view.needle
+                self.records[i].lift = .09
+                self.records[i].fraction = fraction
+        self.studio.tick(now)
         pose = (*self.records, m.cross, *[(id(d.audio), d.pos, d.speed, d.level, tuple(d.knobs), round(d.meter, 3))
                            for d in m.decks])
-        if getattr(self, "pose", None) != pose:
+        if getattr(self, "pose", None) != pose or self.view.place>=3 or any(d.held for d in m.decks):
             self.view.update()
             if self.dual_screens:
                 self.left_view.update()
@@ -641,7 +730,7 @@ class Window(QWidget):
             if self.last_playlist is None:
                 self.session_file.unlink(missing_ok=True)
                 return
-            state = dict(path=str(self.last_playlist), order=self.order.currentIndex())
+            state = dict(path=str(self.last_playlist), order=self.order.currentIndex(), mood=self.mood)
             self.session_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf8")
         except OSError as exc:
             print(exc, file=sys.stderr)
@@ -654,6 +743,7 @@ class Window(QWidget):
                 return False
             tracks, order, target = music.open_playlist(path)
             order = music.Order(state.get("order", order))
+            self.mood = clamp(int(state.get("mood",0)),0,3)
         except FileNotFoundError:
             return False
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
@@ -682,9 +772,11 @@ class Window(QWidget):
             self.tempo_job[1].cancel()
             self.tempo_job = None
         self.tempo_progress.hide()
-        if self.order.currentIndex() == music.Order.TEMPO:
+        if self.order.currentIndex() in (music.Order.TEMPO, music.Order.SMART):
             self.displayed = list(self.library)
-            missing = [i for i, t in enumerate(self.displayed) if t.bpm is None]
+            smart = self.order.currentIndex() == music.Order.SMART
+            missing = [i for i, t in enumerate(self.displayed) if (not hasattr(t,"profile") if smart else t.bpm is None)]
+            self.tempo_progress.setFormat(("Анализ DJ" if smart else "Анализ BPM")+"   ·   %v из %m   ·   %p%")
             self.tempo_rows = enumerate(missing)
             self.tempo_progress.setRange(0, len(missing))
             self.scan_tempo()
@@ -710,6 +802,7 @@ class Window(QWidget):
                 b.setCheckable(True)
                 self.table.setCellWidget(row, 4+i, b)
         self.mark()
+        self.studio.filtered(self.studio.filter)
         for future in self.scans.values():
             future.cancel()
         self.scans.clear()
@@ -764,12 +857,13 @@ class Window(QWidget):
             path, _ = QFileDialog.getOpenFileName(self, "Загрузить плейлист", "", "VELVYNIL (*.velvynil *.spindeck)")
             paths = [path] if path else []
         else:
-            paths, _ = QFileDialog.getOpenFileNames(self, "Добавить MP3", "", "Музыка (*.mp3)")
+            paths, _ = QFileDialog.getOpenFileNames(self, "Добавить MP3", "", "Музыка (*.mp3 *.flac *.wav *.ogg)")
         self.import_files([Path(p) for p in paths])
 
     def import_files(self, paths):
         if not paths:
             return
+        paths = [item for p in paths for item in (sorted(f for f in p.rglob("*") if f.suffix.lower() in music.FORMATS and f.is_file()) if p.is_dir() else [p])]
         try:
             if any(p.suffix.lower() in (".velvynil", ".spindeck") for p in paths):
                 if len(paths) != 1:
@@ -793,7 +887,7 @@ class Window(QWidget):
                 self.remember_playlist()
                 return
             else:
-                batch = [music.Track.read(p) for p in paths if p.suffix.lower() == ".mp3"]
+                batch = [music.Track.read(p) for p in paths if p.suffix.lower() in music.FORMATS]
                 if batch:
                     self.library = [t for t in self.library if not t.demo]+batch
             self.rows()
@@ -810,6 +904,8 @@ class Window(QWidget):
 
     def closeEvent(self, event):
         self.timer.stop()
+        if self.studio.midi:
+            self.studio.midi.close()
         # Поток мог закончить анализ между последним кадром и закрытием окна.
         if self.tempo_job and self.tempo_job[1].done():
             self.collect_tempo()
@@ -844,6 +940,29 @@ def application():
 
 def run():
     app = application()
+    if "--check-build" in sys.argv:
+        import tempfile
+        global LAYOUT
+        with tempfile.TemporaryDirectory() as temp:
+            LAYOUT = Path(temp)/"layout"
+            catalog.HOME = Path(temp)
+            window = Window(sound="check")
+            window.show()
+            def verify():
+                if any(window.pending):
+                    QTimer.singleShot(50,verify)
+                    return
+                ok = window.stream is not None and all(d.audio and d.audio.mix.music.voice is not None and d.audio.lufs > -100 for d in window.mixer.decks)
+                if ok and not window.mixer.decks[0].play:
+                    window.play(0)
+                    QTimer.singleShot(500,verify)
+                    return
+                ok = ok and window.mixer.decks[0].pos>0
+                ok = ok and not window.view.grabFramebuffer().isNull()
+                window.close()
+                app.exit(0 if ok else 2)
+            QTimer.singleShot(400,verify)
+            return app.exec()
     window = Window()
     window.show()
     return app.exec()

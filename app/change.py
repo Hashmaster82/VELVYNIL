@@ -26,6 +26,7 @@ class Pose:
     sleeve: float | None = None
     empty: bool = False
     framing: float = 0
+    platter: float | None = None
 
 
 def resting(deck):

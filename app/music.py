@@ -12,9 +12,11 @@ from mutagen.id3 import ID3, error
 from mutagen.mp3 import MP3
 import soundfile as sf
 
+from . import catalog
 from .automix import Plan, analyze, transition
 
 ASSETS = Path(__file__).parent / "assets"
+FORMATS = (".mp3", ".wav", ".flac", ".ogg")
 MAX_HEADER = 8 * 1024**2
 
 
@@ -22,6 +24,7 @@ class Order(IntEnum):
     ORDERED = 0
     RANDOM = 1
     TEMPO = 2
+    SMART = 3
 
 
 @dataclass(eq=False)
@@ -123,7 +126,7 @@ def open_playlist(path, extract_to=None):
         if not legacy:
             tracks = []
             for name in entries:
-                if not isinstance(name, str) or "\x00" in name or Path(name).suffix.lower() != ".mp3":
+                if not isinstance(name, str) or "\x00" in name or Path(name).suffix.lower() not in FORMATS:
                     raise invalid
                 source = Path(name)
                 if source.anchor and not source.is_absolute():
@@ -182,6 +185,13 @@ def label(tags, fallback):
 
 
 def metadata(path):
+    if path.suffix.lower() != ".mp3":
+        import mutagen
+        info = sf.info(str(path))
+        tags = mutagen.File(path, easy=True)
+        pictures = getattr(tags, "pictures", [])
+        title = " — ".join(str(tags.get(key, [""])[0]) for key in ("artist","title") if tags and tags.get(key))
+        return title or path.stem, pictures[0].data if pictures else None, info.duration
     with path.open("rb") as src:
         mp3 = MP3(src)
         title, cover = label(mp3.tags, path.stem)
@@ -201,17 +211,26 @@ def read_tempo(path):
 
 
 class Audio:
-    def __init__(self, track):
+    def __init__(self, track, allocate=None):
         self.track = track
-        with track.path.open("rb") as src:
-            try:
-                tags = ID3(src)
-            except (error, ValueError, EOFError):
-                tags = None
-            self.title, self.cover = label(tags, track.path.stem)
+        if track.path.suffix.lower() != ".mp3":
+            self.title, self.cover, _ = metadata(track.path)
+        else:
+            with track.path.open("rb") as src:
+                try:
+                    tags = ID3(src)
+                except (error, ValueError, EOFError):
+                    tags = None
+                self.title, self.cover = label(tags, track.path.stem)
         # По пути libsndfile читает файл напрямую. С файловым объектом каждый
         # блок MP3 требует вызова Python из декодера, пока окно занято отрисовкой.
-        self.samples, self.rate = sf.read(str(track.path), dtype="float32", always_2d=True)
+        with sf.SoundFile(str(track.path)) as source:
+            self.rate = source.samplerate
+            if allocate and source.frames>0:
+                self.block, target = allocate((source.frames, source.channels))
+                self.samples = source.read(out=target,always_2d=True)
+            else:
+                self.samples = source.read(dtype="float32",always_2d=True)
         if not len(self.samples):
             raise ValueError("Пустой трек")
         self.duration = len(self.samples)/self.rate
@@ -219,9 +238,26 @@ class Audio:
         high = np.maximum.reduceat(self.samples, points, axis=0)
         low = np.minimum.reduceat(self.samples, points, axis=0)
         self.peaks = np.maximum(high, -low).max(axis=1)
-        self.mix = analyze(self.samples, self.rate)
+        self.mix = catalog.cached(track.path, self.samples, self.rate)
+        self.lufs = self.mix.lufs
+        self.energy, self.sections = catalog.describe(self)
         self.trim, self.end = self.mix.trim, self.mix.end
         beat = self.mix.intro or self.mix.outro
         self.bpm = tempo(self.mix)
         self.confidence = beat.confidence if beat else 0.
         self.cue = self.mix.intro.first if self.mix.intro else self.mix.start
+
+
+def profile(track):
+    from types import SimpleNamespace
+    a = Audio(track)
+    return SimpleNamespace(mix=a.mix, duration=a.duration, energy=a.energy, bpm=a.bpm, sections=a.sections)
+
+
+def annotate(track, a):
+    from types import SimpleNamespace
+    track.profile = SimpleNamespace(mix=a.mix, duration=a.duration)
+    track.energy = a.energy
+    summary = a.mix.music.summary() if a.mix.music else ""
+    track.analysis = summary+f"\nЭнергия {a.energy:.0%} · {a.mix.lufs:.1f} LUFS\n"
+    track.analysis += " · ".join(f"{t//60}:{t%60:02} {s}" for t,s in a.sections)

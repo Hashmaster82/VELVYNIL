@@ -3,6 +3,9 @@ from multiprocessing import get_context
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 import weakref
+from queue import Queue, Empty, Full
+from threading import Thread
+import soundfile as sf
 
 import numpy as np
 import sounddevice as sd
@@ -12,19 +15,18 @@ from .music import Audio
 
 
 def shared_audio(track):
-    audio = Audio(track)
-    # Копируем один раз в рабочем потоке. В канал попадает только имя области.
-    block = SharedMemory(create=True, size=audio.samples.nbytes)
-    weakref.finalize(audio, block.unlink)
-    samples = np.ndarray(audio.samples.shape, np.float32, buffer=block.buf)
-    samples[:] = audio.samples
-    audio.samples, audio.block = samples, block
+    # Декодирование прямо в общую память, без второй копии длинного трека.
+    def allocate(shape):
+        block = SharedMemory(create=True,size=shape[0]*shape[1]*4)
+        return block, np.ndarray(shape,np.float32,buffer=block.buf)
+    audio = Audio(track,allocate)
+    weakref.finalize(audio, audio.block.unlink)
     return audio
 
 
 def describe(audio):
     return (audio.block.name, audio.samples.shape,
-            {k: getattr(audio, k) for k in ("rate", "duration", "trim", "bpm", "cue")})
+            {k: getattr(audio, k) for k in ("rate", "duration", "trim", "bpm", "cue", "lufs")})
 
 
 def attach(description):
@@ -36,8 +38,25 @@ def attach(description):
 
 def apply(m, op, i, value):
     d = m.decks[i]
-    if op == "load":
+    if op in ("start","play","load","release"):
+        m.preview = None
+    if d.mechanics and op in ("play","release","seek","rpm","load"):
+        d.click = 1
+    if op in ("loop","rpm","nudge"):
+        setattr(d, op, value)
+    elif op == "preview":
+        m.preview = (value,0) if value is not None else None
+    elif op == "settings":
+        fx, inertia, normal, limit, mechanics = value
+        m.limiter = limit
+        for deck in m.decks:
+            deck.fx, deck.inertia, deck.normal, deck.mechanics = fx, inertia, normal, mechanics
+    elif op == "load":
         d.load(value)
+    elif op == "reset":
+        for deck in m.decks:
+            deck.rpm = deck.nudge = 1.
+            deck.loop = None
     elif op == "start":
         m.cross = i
         m.decks[1-i].play = False
@@ -53,6 +72,7 @@ def apply(m, op, i, value):
             d.pos = 0
         d.play = value
     elif op == "seek":
+        d.loop = None
         if value is None:
             d.play = False
             d.pos = d.audio.cue
@@ -76,29 +96,110 @@ def apply(m, op, i, value):
         raise ValueError(op)
 
 
-def output(pipe, silent):
+class Writer:
+    def __init__(self, path, rate):
+        self.blocks = Queue(1000)
+        self.error = None
+        self.file = sf.SoundFile(path, "w", samplerate=rate, channels=2)
+        self.thread = Thread(target=self.run)
+        self.thread.start()
+
+    def run(self):
+        try:
+            with self.file:
+                while True:
+                    block = self.blocks.get()
+                    if block is None:
+                        return
+                    self.file.write(block)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def close(self):
+        while self.thread.is_alive():
+            try:
+                self.blocks.put(None,timeout=.1)
+                break
+            except Full:
+                pass
+        self.thread.join()
+
+
+def output(pipe, silent, device, headphones):
     m = Mixer()
     underruns = 0
     bad_blocks = 0
+
+    writer = monitor = None
+    cue = None
+    warning = ""
+    listen = Queue(8)
+
+    def phones(out, frames, timing, status):
+        try:
+            out[:] = listen.get_nowait()
+        except Empty:
+            out.fill(0)
 
     def callback(out, frames, timing, status):
         nonlocal underruns, bad_blocks
         underruns += int(status.output_underflow)
         m.callback(out, frames, timing, status)
+        active = writer
+        if active and not active.error:
+            try:
+                active.blocks.put_nowait(out.copy())
+            except Full:
+                active.error = "Запись прервана, диск не успевает"
+        channel = cue
+        if monitor and channel is not None:
+            audio = m.decks[channel].monitor
+            if audio is not None and len(audio)==frames:
+                try:
+                    listen.put_nowait(np.clip(audio*.35*m.volume,-1,1))
+                except Full:
+                    pass
         if silent:
             peak = np.max(np.abs(out))
             bad_blocks += int(not 0 < peak < 1)
             out.fill(0)
 
     try:
-        m.rate = int(sd.query_devices(kind="output")["default_samplerate"])
-        with sd.OutputStream(samplerate=m.rate, channels=2, blocksize=512,
+        m.rate = int(sd.query_devices(device,kind="output")["default_samplerate"])
+        if headphones is not None:
+            try:
+                monitor = sd.OutputStream(device=headphones,samplerate=m.rate,channels=2,blocksize=512,callback=phones)
+                monitor.start()
+            except Exception as exc:
+                warning = str(exc)
+        with sd.OutputStream(device=device,samplerate=m.rate, channels=2, blocksize=512,
                              dtype="float32", latency="low", callback=callback) as stream:
             pipe.send((m.rate, stream.latency))
             while True:
                 commands = pipe.recv()
                 if commands is None:
                     break
+                audio_commands = []
+                for op,i,v in commands:
+                    if op == "record":
+                        previous_writer, writer = writer, None
+                        if previous_writer:
+                            previous_writer.close()
+                            warning = previous_writer.error or warning
+                        if v:
+                            try:
+                                writer = Writer(v,m.rate)
+                            except Exception as exc:
+                                warning = str(exc)
+                    elif op == "phones":
+                        cue = v
+                    else:
+                        audio_commands.append((op,i,v))
+                commands = audio_commands
+                if writer and writer.error:
+                    warning = writer.error
+                    writer.close()
+                    writer = None
                 prepared = [(op, i, attach(v) if op == "load" else v)
                             for op, i, v in commands]
                 # Освобождаем прежние большие области памяти вне блокировки звука.
@@ -108,7 +209,8 @@ def output(pipe, silent):
                         apply(m, *command)
                     decks = [(d.pos, d.v, d.meter, d.speed, d.play, d.returning, d.bass)
                              for d in m.decks]
-                    state = (m.cross, m.plan, m.finished, decks, underruns, bad_blocks)
+                    state = (m.cross, m.plan, m.finished, decks, underruns, bad_blocks, m.over, warning, bool(writer))
+                    m.over, warning = False, ""
                     m.finished = None
                 del previous
                 pipe.send(state)
@@ -117,14 +219,19 @@ def output(pipe, silent):
     except Exception as exc:
         pipe.send(str(exc))
     finally:
+        if writer:
+            writer.close()
+        if monitor:
+            monitor.close()
         pipe.close()
 
 
 class AudioOutput:
-    def __init__(self, mixer, silent=False):
+    def __init__(self, mixer, silent=False, device=None, headphones=None):
+        self.warning, self.recording, self.over = "", False, False
         ctx = get_context("spawn")
         self.pipe, child = ctx.Pipe()
-        self.process = ctx.Process(target=output, args=(child, silent), daemon=True)
+        self.process = ctx.Process(target=output, args=(child, silent, device, headphones), daemon=True)
         self.process.start()
         child.close()
         self.mixer = mixer
@@ -153,7 +260,7 @@ class AudioOutput:
         if self.pending:
             if not self.pipe.poll():
                 return
-            cross, plan, finished, decks, self.underruns, self.bad_blocks = self.receive()
+            cross, plan, finished, decks, self.underruns, self.bad_blocks, self.over, self.warning, self.recording = self.receive()
             self.references.clear()
             # Ответ на предыдущий кадр не должен отменить новую команду пользователя.
             if not self.commands:
@@ -181,7 +288,7 @@ class AudioOutput:
         except OSError:
             pass
         self.pipe.close()
-        self.process.join(2)
+        self.process.join(15 if self.recording else 2)
         if self.process.is_alive():
             self.process.terminate()
             self.process.join()

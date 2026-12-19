@@ -15,11 +15,19 @@ def clamp(x, low=0, high=1):
 class Deck:
     def __init__(self):
         self.level = .86
+        self.inertia = 1.
+        self.fx = (0.,0.,0.,0.)
+        self.normal = self.mechanics = False
+        self.rng = np.random.default_rng()
+        self.click = 0
         self.knobs = [0.]*5
         self.load(None)
 
     def load(self, audio):
         self.audio = audio
+        self.loop = None
+        self.rpm = self.nudge = 1.
+        self.monitor = None
         self.pos = self.v = self.meter = 0.
         self.play = self.held = self.returning = False
         self.target = None
@@ -45,6 +53,7 @@ class Deck:
 
     def process(self, n, rate, bass_curve=None):
         self.meter *= .85
+        self.monitor = None
         if self.returning:
             self.elapsed += n/rate
             t = min(1., self.elapsed/self.recovery)
@@ -52,14 +61,22 @@ class Deck:
             self.returning = t < 1
         drag = self.held and self.target is not None
         stop = self.held or not self.play
-        target = clamp((self.target-self.pos)*70, -15, 15) if drag else 0 if stop else self.speed
+        target = clamp((self.target-self.pos)*70, -15, 15) if drag else 0 if stop else self.speed*self.rpm*self.nudge
+        hiss, crackle, drive, wow = self.fx
+        if wow and not drag:
+            target *= 1+wow*math.sin(self.pos*math.tau/1.8)
         if not self.audio or (abs(self.v) < .0001 and abs(target) < .0001):
             self.v = 0
             return None
         tau = .004 if drag else .065 if stop else .032
+        if not drag:
+            tau *= self.inertia
         v = target+(self.v-target)*np.exp(-np.arange(1, n+1)/(rate*tau))
         self.v = v[-1]
         positions = self.pos+np.cumsum(v)/rate
+        if self.loop and not drag:
+            start, end = self.loop
+            positions = np.where(positions>=end,start+(positions-start)%(end-start),positions)
         self.pos = clamp(positions[-1], 0, self.duration)
         if self.pos >= self.duration and self.v > 0:
             self.play = False
@@ -68,7 +85,12 @@ class Deck:
         indices = positions*self.audio.rate
         k = np.clip(indices, 0, len(samples)-1).astype(int)
         frac = np.clip(indices-k, 0, 1)[:, None]
-        y = samples[k]*(1-frac)+samples[np.minimum(k+1, len(samples)-1)]*frac
+        a, b = samples[k], samples[np.minimum(k+1, len(samples)-1)]
+        if drag or abs(self.v-1) > .0001:
+            left, right = samples[np.maximum(0,k-1)], samples[np.minimum(k+2,len(samples)-1)]
+            y = a+.5*frac*(b-left+frac*(2*left-5*a+4*b-right+frac*(3*(a-b)+right-left)))
+        else:
+            y = a*(1-frac)+b*frac
         y[(positions < 0) | (positions >= self.duration)] = 0
         if y.shape[1] == 1:
             y = np.repeat(y, 2, axis=1)
@@ -91,7 +113,19 @@ class Deck:
             y = low(y, 20000*200**filt, 2)
         elif filt > 0:
             y -= low(y, 20*400**filt, 3)
-        y *= self.audio.trim*self.level*2**gain
+        trim = self.audio.trim
+        loud = getattr(self.audio,"lufs", -math.inf)
+        if self.normal and math.isfinite(loud):
+            trim = min(3.,10**((-16-loud)/20))
+        y *= trim*2**gain
+        if drive:
+            y = np.tanh(y*drive)/drive
+        if hiss or crackle:
+            noise = self.rng.standard_normal(n)
+            noise *= hiss+crackle*(self.rng.random(n)<3/rate)
+            y += (noise*np.minimum(1,abs(v)))[:,None]
+        self.monitor = y
+        y = y*self.level
         self.meter = max(self.meter, np.max(abs(y)))
         return y
 
@@ -102,6 +136,9 @@ class Mixer:
         self.lock = RLock()
         self.decks = [Deck(), Deck()]
         self.volume = .75
+        self.style = 0
+        self.limiter = self.over = False
+        self.preview = None
         self.cross = .5
         self._fade_left = 0
         self.plan = self.finished = None
@@ -132,7 +169,7 @@ class Mixer:
     def queue(self, i, reserve=0):
         a, b = self.decks[i], self.decks[1-i]
         speed = 1 if a.returning else a.speed
-        plan = transition(a.audio, b.audio, a.pos, speed, reserve*max(1., a.speed))
+        plan = transition(a.audio, b.audio, a.pos, speed, reserve*max(1., a.speed), self.style)
         self.schedule(i, plan)
 
     def schedule(self, i, plan):
@@ -210,7 +247,22 @@ class Mixer:
                     y = deck.process(n, self.rate)
                     if y is not None:
                         out += y*np.cos((balance-i)*math.pi/2)
+            for d in self.decks:
+                if d.click > 0:
+                    t = np.arange(n)/self.rate
+                    out += (.055*np.exp(-170*t)*np.sin(4900*t))[:,None]
+                    d.click = 0
+                if d.mechanics and d.v:
+                    out += (.0008*np.sin(2*math.pi*50*(d.pos+np.arange(n)/self.rate))*min(1,abs(d.v)))[:,None]
+            if self.preview:
+                source, offset = self.preview
+                chunk = source[offset:offset+n]
+                out[:len(chunk)] = chunk
+                self.preview = (source,offset+n) if offset+n<len(source) else None
             out *= self.volume
+            self.over |= bool(np.max(np.abs(out))>=1)
+            if self.limiter:
+                out = np.sign(out)*(.88+.12*np.tanh((np.abs(out)-.88)/.12))*(np.abs(out)>.88)+out*(np.abs(out)<=.88)
             return np.clip(out, -1, 1)
 
     def callback(self, out, frames, timing, status):
