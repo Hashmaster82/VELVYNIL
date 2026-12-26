@@ -159,6 +159,8 @@ class Analysis:
     fade_out: float = 0.
     music: MusicMap | None = field(default=None, repr=False)
 
+    sections: list = field(default_factory=list, repr=False)
+
     def dense(self, start, length):
         # Две плотные партии требуют более узкого обмена в средней полосе.
         mid = self.levels[round(start*FPS):round((start+length)*FPS), 2]
@@ -214,6 +216,13 @@ def analyze(samples, rate, *, rhythm_only=False):
     if rhythm_only:
         return result
     result.music = analyze_music(samples, rate)
+    # Перекрывающиеся окна позволяют найти пульс после свободного вступления
+    # и до смены темпа. Анализ выполняется в потоке загрузки.
+    for offset in range(lo, hi-40*FPS, 40*FPS):
+        g = grid(levels[offset:min(hi, offset+84*FPS), 1:], offset)
+        if g and g.confidence >= .35:
+            g.phrase = phrase_offset(g, levels)
+            result.sections.append(g)
     # Сколько времени нужно тихому вступлению до рабочего уровня. Оставляем
     # запас в одно окно, чтобы пауза между ударами не считалась затуханием.
     body = windows[power > (.35*rms)**2]
@@ -304,7 +313,7 @@ def bass_swap(a, b, start, cue, beat, ratio):
     return (.25, .5, .75)[score.argmax()]
 
 
-def transition(a, b, pos, speed, reserve=0, style=0):
+def edge_transition(a, b, pos, speed, reserve=0, style=0):
     x, y = a.mix.outro, b.mix.intro
     end = phrase_end(a.mix) if x else None
     if end and y and y.first-b.mix.start < 8*y.beat+b.mix.fade_in:
@@ -361,3 +370,73 @@ def transition(a, b, pos, speed, reserve=0, style=0):
     seconds = 4+min(4., b.mix.fade_in)
     length = min(seconds*speed, left*.8, (b.mix.end-b.mix.start)*.35*speed)
     return free_transition(a, b, pos+left-length, length, b.mix.start, speed)
+
+
+def phrases(mix, incoming, bars, earliest):
+    grids = [mix.intro if incoming else mix.outro, *mix.sections]
+    seen = set()
+    for g in grids:
+        if not g:
+            continue
+        count = 4*bars
+        length = count*g.beat
+        offset = g.phrase or 0
+        if not incoming and g is mix.outro:
+            end = phrase_end(mix)
+            if end:
+                offset = round((end-g.first)/g.beat) % 16
+        for i in range(offset, len(g.hits)-count+1, 16):
+            t = g.first+i*g.beat
+            if t < earliest or t+length > mix.end+.02:
+                continue
+            if incoming:
+                if t+1.4*length > mix.end:
+                    continue
+                skipped = t-mix.start
+            else:
+                if t < mix.start+length*(1 if bars == 32 else .4):
+                    continue
+                skipped = mix.end-t-length
+            key = round(t, 1), round(g.bpm, 1)
+            if key in seen or not g.stable(t, count):
+                continue
+            seen.add(key)
+            notes = mix.music.section_key(t, length) if mix.music else None
+            yield skipped/(mix.end-mix.start), t, g, notes, mix.dense(t, length)
+
+
+def transition(a, b, pos, speed, reserve=0, style=0):
+    base = edge_transition(a, b, pos, speed, reserve, style)
+    if style >= 4:
+        return base
+    # При небольшом выигрыше сохраняем исходную длину обеих записей.
+    def cost(bars, clash, dense, skipped):
+        return 1.25*clash + .65*dense + skipped*1.6 - bars/16
+
+    best = cost(base.bars, base.clash, base.mid_span == .36, 0) if base.bars else .85
+    choice = None
+    for bars in ((32,16,8,4), (32,16,8,4), (16,8,4), (4,))[style]:
+        if -bars/16+.09 >= best:
+            break
+        left = sorted(phrases(a.mix, False, bars, pos+reserve), key=lambda p:p[0])
+        if not left:
+            continue
+        right = sorted(phrases(b.mix, True, bars, 0), key=lambda p:p[0])
+        for lost, start, x, k1, d1 in left:
+            for skip, cue, y, k2, d2 in right:
+                if cost(bars, False, False, lost+skip)+.09 >= best:
+                    break
+                ratio = y.beat/x.beat
+                if abs(speed*ratio-1) > (.035 if bars == 32 else .05 if bars > 4 else .08):
+                    continue
+                clash = not compatible(k1, k2, ratio)
+                dense = d1 and d2
+                score = cost(bars, clash, dense, lost+skip)+.09
+                if score < best:
+                    best = score
+                    choice = Plan(start, bars*4*x.beat, bars, cue=cue, ratio=ratio,
+                                  mid_span=min(.25, 2/bars) if clash else .36 if dense else .8,
+                                  clash=clash)
+    if choice and choice.bars == 32:
+        choice.swap = bass_swap(a.mix, b.mix, choice.start, choice.cue, choice.length/128, choice.ratio)
+    return choice or base

@@ -42,6 +42,15 @@ ROOMS = (
     ("Советский гараж", "garage", .55, (.22,.58,.91), (1.,.42,.105)),
     ("Советская детская", "kids", .408, (1.,.87,.55), (.86,.55,.29)),
     ("Чёрный фон", "black", 0., (.46,)*3, (.34,)*3),
+    ("На Луне", "moon", .135, (0.65, 0.75, 1), (0.4, 0.55, 0.85)),
+    ("На Марсе", "mars", .22, (1, 0.38, 0.14), (1, 0.74, 0.52)),
+    ("На заводе виниловых пластинок", "press", 0.35, (1, 0.55, 0.25), (0.35, 0.65, 0.83)),
+    ("Среди снежных гор", "snow", .21, (1, 0.66, 0.64), (0.45, 0.7, 1)),
+    ("На пляже", "beach", .09, (1, 0.8, 0.45), (0.25, 0.83, 1)),
+    ("В спортзале", "gym", 0.32, (1, 0.22, 0.18), (0.65, 0.73, 1)),
+    ("В Сибири", "taiga", .16, (0.55, 0.79, 1), (1, 0.73, 0.34)),
+    ("Советская новогодняя открытка", "card", .12, (1, 0.39, 0.22), (0.43, 0.73, 1)),
+    ("Тропический вид", "island", 0.32, (0.38, 1, 0.68), (0.24, 0.76, 1)),
 )
 ROOM_CLOCK = monotonic()
 
@@ -50,10 +59,11 @@ ROOM_LIGHT = """
 uniform int room;
 uniform vec2 lamps;
 uniform float phase;
+float hash(vec2 p){return fract(sin(dot(p,vec2(74.5,123.7)))*25345.34);}
 vec3 illuminate(vec3 rgb, vec2 st){
     float side=smoothstep(.25,.75,st.x);
     float gain=mix(lamps.x,lamps.y,side);
-    if(room==4){
+    if(room==4 || room==12 || room==15){
         // Мягкая движущаяся тень от окна.
         float line=st.x-.48*st.y+.13*sin(phase*.19);
         gain*=.78+.22*smoothstep(-.2,.12,sin(line*14.));
@@ -88,11 +98,34 @@ vec3 illuminate(vec3 rgb, vec2 st){
         vec2 delta=(st-vec2(.858,.198))*vec2(3.,1.);
         rgb+=vec3(.21,.105,.022)*exp(-8.*dot(delta,delta))*lamps.y;
     }
-    if(room==8){
+    if(room==8 || room==16 || room==18){
         // Тени от листвы за окном медленно смещаются по комнате.
         vec2 leaf=st*vec2(46.,15.)+vec2(.54*sin(.86*phase),.31*cos(.62*phase));
         float shade=sin(leaf.x+1.6*sin(leaf.y))+cos(leaf.y*1.7+.7*sin(leaf.x));
         gain*=1.-.19*smoothstep(-.3,1.55,shade);
+    }
+    if(room==10){
+        vec2 star=st*vec2(180.,60.);
+        float seed=hash(floor(star));
+        float glint=.55+.42*sin(phase*1.7+seed*81.);
+        rgb+=vec3(.78,.87,1.)*glint*step(.89,seed)*(1.-smoothstep(.02,.14,length(fract(star)-.5)))
+               *(1.-smoothstep(.16,.31,st.y));
+    }
+    if(room==11 || room==13){
+        // Свет над гребнями гор и марсианская дымка.
+        float haze=sin(st.x*11.+st.y*3.+phase*.24);
+        gain*=.95+.05*haze;
+    }
+    if(room==14){
+        // Блики на воде за линией прибоя.
+        float sea=smoothstep(.14,.19,st.y)*(1.-smoothstep(.19,.32,st.y))
+                 *smoothstep(.26,.52,st.x);
+        float wave=sin(380.*st.y+phase*1.9+sin(st.x*86.+phase));
+        rgb+=vec3(.08,.12,.14)*sea*smoothstep(.84,1.,wave);
+    }
+    if(room==17){
+        vec2 delta=(st-vec2(.79,.075))*vec2(3.,1.);
+        rgb+=vec3(.22,.12,.035)*exp(-42.*dot(delta,delta))*(1.+.5*sin(phase*1.6));
     }
     return rgb*gain;
 }
@@ -201,7 +234,6 @@ uniform sampler2D panorama;
 uniform vec2 scale;
 uniform float side, crop;
 """ + ROOM_LIGHT + """
-float hash(vec2 p){return fract(sin(dot(p,vec2(74.5,123.7)))*25345.34);}
 float noise2(vec2 p){
     vec2 f=fract(p),i=floor(p);
     f=f*f*(3.-2.*f);
@@ -233,7 +265,7 @@ void main(){
         float haze=noise2(sampleUV*vec2(9.,4.)+vec2(phase*.095,phase*.05));
         scene+=vec3(.12,.083,.049)*haze*haze;
     }
-    if(room==0 || room==3 || room>=6){
+    if(room==0 || room==3 || (room>=6 && room!=10)){
         vec2 dust=sampleUV*vec2(82.,19.)+vec2(.15*sin(phase*.32),phase*.23);
         float seed=hash(floor(dust));
         vec2 mote=fract(dust)-.5+.23*sin(vec2(phase*.6,phase*.28)+seed*73.);

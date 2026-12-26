@@ -292,6 +292,7 @@ class Studio:
     def filtered(self,index):
         from collections import Counter
         self.filter = index
+        self.w.sleeves.update()
         counts = Counter(str(t.path).casefold() for t in self.w.displayed)
         for row,t in enumerate(self.w.displayed):
             hide = (index==1 and str(t.path) not in self.data.get("stars",[])) or (index==2 and counts[str(t.path).casefold()]<2)
@@ -318,6 +319,7 @@ class Studio:
                 w.library.insert(max(0,old+move),t)
             w.rows()
         m = QMenu(w)
+        action(m,"Automix отсюда",lambda:w.automix_from(t))
         action(m,"Избранное",star,path in stars)
         for n,label in [(-1,"Выше"),(1,"Ниже"),(0,"Убрать из списка")]:
             reason = AUTO_HINT if w.auto else ""

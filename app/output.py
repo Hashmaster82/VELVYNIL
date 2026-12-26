@@ -213,7 +213,7 @@ def output(pipe, silent, device, headphones):
                     visible = m.visible
                     decks = [(d.pos, d.v, d.meter, d.speed, d.play, d.returning, d.bass)
                              for d in visible.decks]
-                    state = (bool(m.preview), visible.cross, m.plan, m.finished, decks, underruns, bad_blocks, m.over, warning, bool(writer))
+                    state = (bool(m.preview), visible.cross, visible.plan, m.finished, decks, underruns, bad_blocks, m.over, warning, bool(writer))
                     m.over, warning = False, ""
                     m.finished = None
                 del previous
@@ -275,7 +275,7 @@ class AudioOutput:
                 if not previewing:
                     m.preview = None
                 elif m.preview:
-                    m.preview.cross = cross
+                    m.preview.cross, m.preview.plan = cross, plan
                 for d, state in zip(m.visible.decks, decks):
                     d.pos, d.v, d.meter, speed, d.play, d.returning, d.bass = state
                     if auto or previewing:

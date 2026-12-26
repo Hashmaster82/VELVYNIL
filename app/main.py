@@ -1,4 +1,5 @@
 """Главное окно VELVYNIL и управление очередью."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
@@ -18,6 +19,7 @@ from .change import Change, CYCLE, HALF, resting, cue_motion, ease
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
 from .view import LeftView, View
+from .displays import Waves, Sleeves
 from .scene import ROOMS
 from .widgets import AUTO_HINT, STYLE, Panel, button, clock, line, screen_button, slider, sync
 
@@ -121,6 +123,9 @@ class Window(QWidget):
         self.unread = iter(())
         self.build()
         self.studio = Studio(self)
+        self.sleeve_action.setChecked(self.studio.data.get("sleeves", True))
+        self.sleeves.setVisible(self.sleeve_action.isChecked())
+        self.sleeve_action.toggled.connect(self.set_sleeves)
         self.stream = None
         if sound:
             try:
@@ -151,6 +156,7 @@ class Window(QWidget):
         logo = QLabel("VELVYNIL")
         logo.setObjectName("logo")
         place = QComboBox()
+        place.setFixedWidth(155)
         place.addItems([room[0] for room in ROOMS])
         place.currentIndexChanged.connect(self.world)
         place.setCurrentIndex(place.findText("Ночной клуб"))
@@ -178,8 +184,12 @@ class Window(QWidget):
         self.exit_vinyl.hide()
         self.dual_button = button("2 экрана", self.monitor_menu)
         self.dual_button.setToolTip("Выбрать раскладку на двух мониторах")
+        self.waves = Waves(self)
+        self.waves_button = button("waves", self.refresh_waves)
+        self.waves_button.setCheckable(True)
+        self.waves_button.setToolTip("Общая шкала времени и доли обеих дек")
         toolbar = line()
-        toolbar.addLayout(line(logo, self.dual_button, place, None), 1)
+        toolbar.addLayout(line(logo, self.dual_button, place, self.waves_button, None), 1)
         toolbar.addLayout(line(button("Дека A", lambda: self.solo(0), "angle"),
                                button("Общий вид", self.reset_camera, "overview"),
                                button("Дека B", lambda: self.solo(1), "angle")))
@@ -207,7 +217,7 @@ class Window(QWidget):
         self.cross.setObjectName("cross")
         self.cross.setMinimumHeight(26)
         center.addLayout(line("A", self.cross, "B"))
-        self.toggle = button("Автосведение", self.automix)
+        self.toggle = button("AUTOMIX", self.automix)
         self.toggle.setCheckable(True)
         center.addWidget(self.toggle)
         controls = line(self.panels[0], mix, self.panels[1])
@@ -235,6 +245,8 @@ class Window(QWidget):
         menu.addAction("Открыть…", lambda: self.open_files(True))
         self.save_action = menu.addAction("Сохранить как…", self.save)
         menu.addAction("Демосет", self.demo)
+        self.sleeve_action = menu.addAction("Стопка конвертов")
+        self.sleeve_action.setCheckable(True)
         menu.addSeparator()
         self.clear_action = menu.addAction("Очистить", self.clear_playlist)
         col.addLayout(line(self.count, self.search, self.mode, None, self.order, playlists,
@@ -267,10 +279,28 @@ class Window(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         for i, width in enumerate([46, 400, 110, 80, 54, 54]):
             self.table.setColumnWidth(i, width)
-        col.addWidget(self.table, 1)
+        self.sleeves = Sleeves(self)
+        self.table.itemSelectionChanged.connect(self.sleeves.update)
+        shelf = line(self.table, self.sleeves)
+        shelf.setStretch(0, 2)
+        shelf.setStretch(1, 1)
+        col.addLayout(shelf, 1)
         QShortcut(Qt.Key_Escape, self, activated=self.escape)
         QShortcut(Qt.Key_Space, self, activated=lambda: self.play_visible(self.view))
         self.arrange(layout)
+
+    def set_sleeves(self, enabled):
+        self.sleeves.setVisible(enabled)
+        self.studio.data["sleeves"] = enabled
+        self.studio.save()
+
+    def refresh_waves(self):
+        visible = self.waves_button.isChecked() and self.focus is None and not self.screen_mode
+        self.waves.setVisible(visible)
+        if visible:
+            width = min(430, self.view.width()//2)
+            self.waves.setGeometry((self.view.width()-width)//2, 5, width, min(96, self.view.height()//3))
+            self.waves.update()
 
     def help(self):
         QMessageBox.information(self, "Как играть",
@@ -284,8 +314,9 @@ class Window(QWidget):
             "Значки у ползунка разворачивают вертушки или список с волнами. Esc — назад.\n\n"
             "«2 экрана» — установка и управление на разных экранах или панорама "
             "с микшером по центру. Esc на любом экране возвращает обычное окно.\n\n"
-            "Перед автосведением выберите порядок. Изменение темпа, баланса или позиции "
-            "отключает автоматику. Плейлисты хранят пути к MP3.")
+            "waves показывает удары обеих дек. «Плейлист → Стопка конвертов» меняет вид списка.\n"
+            "Перед AUTOMIX выберите порядок. Изменение темпа, баланса или позиции "
+            "отключает автоматику. Плейлисты хранят пути к аудиофайлам.")
 
     def world(self, index):
         if self.dual_screens:
@@ -493,6 +524,7 @@ class Window(QWidget):
             self.changes = [None, None]
         if self.auto:
             self.auto = False
+            self.sleeves.update()
             self.waiting_tempo = False
             self.command("cancel")
             self.cancel_loading()
@@ -545,7 +577,7 @@ class Window(QWidget):
             return
         self.manual()
         self.library = [t for t in self.library if id(t) not in removed]
-        self.remaining = iter(())
+        self.remaining = deque()
         self.rows()
 
     def play_row(self, row, column):
@@ -557,14 +589,24 @@ class Window(QWidget):
         self.manual()
         self.load(i, track)
 
-    def automix(self):
+    def automix_from(self, track):
+        if track in self.library:
+            self.manual()
+            self.toggle.setChecked(True)
+            self.automix(track)
+
+    def automix(self, first=None):
         if self.auto or not self.library:
             self.manual()
             self.toggle.setChecked(False)
             return
         self.changes = [None, None]
         self.command("reset")
+        self.first_track = first
+        self.up_next = None
+        self.remaining = deque()
         self.auto = True
+        self.sleeves.update()
         self.availability(self.order, AUTO_HINT)
         self.cancel_loading()
         self.waiting_tempo = self.tempo_job is not None
@@ -576,15 +618,18 @@ class Window(QWidget):
         a, b = self.mixer.decks
         i = int(b.play and (not a.play or self.mixer.cross > .5))
         d = self.mixer.decks[i]
-        current = d.audio.track if d.play and d.audio else None
+        current = self.first_track or (d.audio.track if d.play and d.audio else None)
         if self.order.currentIndex() == music.Order.SMART:
             ordered = catalog.smart_order(self.library, current, self.mood) if current in self.library else list(self.displayed)
             if current in self.library:
                 self.show_rows([current,*ordered])
-            self.remaining = iter(ordered)
+            self.remaining = deque(ordered)
         else:
-            self.remaining = iter(play_order(self.library, current, self.order.currentIndex()))
-        if current in self.library:
+            self.remaining = deque(play_order(self.library, current, self.order.currentIndex()))
+        if self.first_track in self.library:
+            self.remaining.appendleft(self.first_track)
+            self.advance(i, "start")
+        elif current in self.library:
             self.start_auto(i)
         else:
             self.advance(i, "start")
@@ -595,7 +640,9 @@ class Window(QWidget):
         self.advance(1-i, "queue")
 
     def advance(self, i, action):
-        track = next(self.remaining, None)
+        track = self.remaining.popleft() if self.remaining else None
+        self.up_next = track if action == "queue" else None
+        self.sleeves.update()
         if track:
             self.load(i, track, action)
         elif action == "start":
@@ -707,6 +754,9 @@ class Window(QWidget):
             track.title = audio.title
             music.annotate(track, audio)
             track.icon = QIcon(QPixmap.fromImage(thumbnail(audio.cover)))
+            if audio.cover:
+                audio.sleeve = QPixmap.fromImage(QImage.fromData(audio.cover)).scaled(
+                    420, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             track.info = (f"{audio.bpm:g} BPM", clock(audio.duration))
             self.command("load", i, audio)
             if action == "queue":
@@ -789,6 +839,7 @@ class Window(QWidget):
                 self.records[i].lift = .09
                 self.records[i].fraction = fraction
         self.studio.tick(now)
+        self.refresh_waves()
         # Освещение сцен продолжает меняться и на паузе.
         self.view.update()
         if self.dual_screens:
@@ -801,7 +852,7 @@ class Window(QWidget):
 
     def clear_playlist(self):
         if QMessageBox.question(self, "Очистить плейлист?",
-                "Автосведение выключится. Треки на деках и файлы на диске останутся.",
+                "AUTOMIX выключится. Треки на деках и файлы на диске останутся.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self.replace_playlist([])
             self.last_playlist = None
@@ -849,7 +900,7 @@ class Window(QWidget):
     def replace_playlist(self, tracks, target=None):
         self.manual()
         self.cancel_loading()
-        self.remaining = iter(())
+        self.remaining = deque()
         self.mode.clear()
         self.library = tracks
         self.playlist_file = target
@@ -902,6 +953,7 @@ class Window(QWidget):
         self.studio.filtered(self.studio.filter)
 
     def mark_row(self, row, t):
+        self.sleeves.update()
         title = self.table.item(row, 1)
         detail = getattr(t, "issue", None) or getattr(t, "analysis", "")
         title.setToolTip(f"{t.path}\n{detail}" if detail else str(t.path))
@@ -957,7 +1009,7 @@ class Window(QWidget):
                 if len(paths) != 1:
                     raise ValueError("Откройте один плейлист отдельно от MP3")
                 if self.auto or any(not t.demo for t in self.library):
-                    if QMessageBox.question(self, "Плейлист", "Заменить фонотеку и выключить автосведение? "
+                    if QMessageBox.question(self, "Плейлист", "Заменить фонотеку и выключить AUTOMIX? "
                                             "Треки на деках останутся.") != QMessageBox.Yes:
                         return
                 try:

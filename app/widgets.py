@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSlider,
 from .motor import clamp
 
 
-AUTO_HINT = "Недоступно во время автосведения.\nСначала выключите «Автосведение»."
+AUTO_HINT = "Недоступно во время AUTOMIX.\nСначала выключите AUTOMIX."
 
 
 STYLE = """

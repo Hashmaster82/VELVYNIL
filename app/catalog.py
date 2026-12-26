@@ -7,7 +7,7 @@ import sqlite3
 
 import numpy as np
 
-from .automix import Analysis, Grid, analyze, transition, FPS
+from .automix import Analysis, Grid, analyze, edge_transition, FPS
 from .harmony import MusicMap
 
 HOME = Path(os.getenv("LOCALAPPDATA") or Path.home())/"VELVYNIL"
@@ -18,8 +18,9 @@ def pack(m):
     data = dict(levels=m.levels, notes=m.music.notes,
                 tonic=-1 if m.music.tonic is None else m.music.tonic,
                 meta=[m.start, m.end, m.trim, m.fade_in, m.fade_out, m.lufs])
-    for name in ("intro", "outro"):
-        g = getattr(m, name)
+    data["count"] = len(m.sections)
+    for name, g in [("intro", m.intro), ("outro", m.outro), *enumerate(m.sections)]:
+        name = str(name)
         if g:
             data[name] = [g.first, g.beat, g.confidence, -1 if g.phrase is None else g.phrase]
             data[name+"hits"] = g.hits
@@ -39,6 +40,7 @@ def unpack(blob):
         music = MusicMap(data["notes"], None if k < 0 else k)
         start, end, trim, fi, fo, loud = map(float, data["meta"])
         m = Analysis(start, end, trim, grid("intro"), grid("outro"), data["levels"], fi, fo, music)
+        m.sections = [grid(str(i)) for i in range(int(data["count"]))]
         m.lufs = loud
         return m
 
@@ -50,7 +52,7 @@ def cached(path, samples, rate):
         HOME.mkdir(parents=True, exist_ok=True)
         stat = path.stat()
         import importlib.util
-        key = (f"5/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
+        key = (f"6/{stat.st_size}/{stat.st_mtime_ns}/{rate}/{len(samples)}/"
                f"{bool(importlib.util.find_spec('pyloudnorm'))}")
         db = sqlite3.connect(HOME/"analysis.db", timeout=1)
         db.execute("CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, stamp TEXT, data BLOB)")
@@ -120,7 +122,7 @@ def smart_order(tracks, current, mood):
                 return 100
             cost = abs(t.energy-target)
             if hasattr(current,"profile"):
-                plan = transition(current.profile,t.profile,0,1)
+                plan = edge_transition(current.profile,t.profile,0,1)
                 cost += .65*(1-plan.bars/32) + .3*plan.clash
                 cost += min(.55, abs((t.bpm or 0)-(current.bpm or 0))/40)
             return cost
