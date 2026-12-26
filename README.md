@@ -4,15 +4,7 @@
 
 Две виниловые деки и микшер на рабочем столе. Удержите пластинку мышью, чтобы услышать, как замедляется звук. Прокрутите её назад и отпустите, чтобы продолжить с выбранного места.
 
-![VELVYNIL — общий вид двух дек и микшера](renders/setup.png)
-
-<p align="center">
-  <a href="renders/deck-a.png"><img src="renders/deck-a.png" width="32%" alt="Дека A"></a>
-  <a href="renders/mixer.png"><img src="renders/mixer.png" width="32%" alt="Двухканальный микшер"></a>
-  <a href="renders/deck-b.png"><img src="renders/deck-b.png" width="32%" alt="Дека B и тонарм"></a>
-</p>
-
-*Рендеры 3D-модели VELVYNIL. Нажмите на изображение, чтобы рассмотреть детали.*
+![VELVYNIL — виниловая DJ-студия для Windows](renders/VELVYNIL-Motion-Cover.jpg)
 
 ## За пультом
 
