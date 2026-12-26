@@ -38,14 +38,17 @@ def attach(description):
 
 def apply(m, op, i, value):
     d = m.decks[i]
-    if op in ("start","play","load","release"):
+    if op in ("start","play","load","release","seek","reset","rpm","nudge","loop"):
         m.preview = None
     if d.mechanics and op in ("play","release","seek","rpm","load"):
         d.click = 1
     if op in ("loop","rpm","nudge"):
         setattr(d, op, value)
     elif op == "preview":
-        m.preview = (value,0) if value is not None else None
+        if value is None:
+            m.preview = None
+        else:
+            m.start_preview(value)
     elif op == "settings":
         fx, inertia, normal, limit, mechanics = value
         m.limiter = limit
@@ -207,9 +210,10 @@ def output(pipe, silent, device, headphones):
                 with m.lock:
                     for command in prepared:
                         apply(m, *command)
+                    visible = m.visible
                     decks = [(d.pos, d.v, d.meter, d.speed, d.play, d.returning, d.bass)
-                             for d in m.decks]
-                    state = (m.cross, m.plan, m.finished, decks, underruns, bad_blocks, m.over, warning, bool(writer))
+                             for d in visible.decks]
+                    state = (bool(m.preview), visible.cross, m.plan, m.finished, decks, underruns, bad_blocks, m.over, warning, bool(writer))
                     m.over, warning = False, ""
                     m.finished = None
                 del previous
@@ -260,7 +264,7 @@ class AudioOutput:
         if self.pending:
             if not self.pipe.poll():
                 return
-            cross, plan, finished, decks, self.underruns, self.bad_blocks, self.over, self.warning, self.recording = self.receive()
+            previewing, cross, plan, finished, decks, self.underruns, self.bad_blocks, self.over, self.warning, self.recording = self.receive()
             self.references.clear()
             # Ответ на предыдущий кадр не должен отменить новую команду пользователя.
             if not self.commands:
@@ -268,9 +272,13 @@ class AudioOutput:
                     m.cross, m.plan = cross, plan
                     if finished is not None:
                         m.finished = finished
-                for d, state in zip(m.decks, decks):
+                if not previewing:
+                    m.preview = None
+                elif m.preview:
+                    m.preview.cross = cross
+                for d, state in zip(m.visible.decks, decks):
                     d.pos, d.v, d.meter, speed, d.play, d.returning, d.bass = state
-                    if auto:
+                    if auto or previewing:
                         d.speed = speed
         controls = [(d.level, d.knobs, d.held, d.target, None if auto else d.speed)
                     for d in m.decks]

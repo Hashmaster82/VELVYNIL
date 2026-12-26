@@ -234,6 +234,28 @@ class Plan:
     swap: float = .5  # Доля перехода, на которой меняется бас.
     mid_span: float = .8  # Ширина обмена средними относительно всего перехода.
     clash: bool = False
+    recovery_delay: float = 0.
+    recovery_duration: float = 0.
+
+    def plan_recovery(self, mix):
+        # 24 такта по умолчанию. Ищем длинный провал атак баса и перкуссии.
+        bar = self.length*self.ratio/self.bars
+        self.recovery_duration = max(36., 24*bar)
+        start = round((self.cue+self.length*self.ratio)*FPS)
+        bands = mix.levels[start:start+90*FPS, 1:]
+        seconds = len(bands)//FPS
+        if seconds < 16:
+            return
+        attacks = np.maximum(0., np.diff(bands, axis=0, prepend=bands[:1]))
+        peaks = attacks[:seconds*FPS].reshape(seconds, FPS, 3).max(axis=1)
+        reference = np.percentile(peaks, 80, axis=0)
+        quiet = np.all(peaks < np.maximum(reference*.28, .0001), axis=1)
+        edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+        for lo, hi in edges.reshape(-1, 2):
+            if hi-lo >= 16:
+                self.recovery_delay = float(lo+1)
+                self.recovery_duration = min(self.recovery_duration, float(hi-lo-2))
+                break
 
 
 def free_transition(a, b, start, length, cue, speed):

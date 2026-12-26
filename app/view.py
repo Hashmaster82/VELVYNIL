@@ -93,7 +93,7 @@ class View(QOpenGLWidget):
             pair_aspect = 2*max(s.geometry().width()/s.geometry().height()
                                 for s in self.ui.dual_screens)
         self.scene.draw(self.defaultFramebufferObject(), size, *self.camera(),
-                        self.ui.mixer, None if self.panorama else self.deck, self.place,
+                        self.ui.mixer.visible, None if self.panorama else self.deck, self.place,
                         self.ui.records, 2*self.deck-1 if self.panorama else 0, pair_aspect)
 
     def point(self, p, height=.918):

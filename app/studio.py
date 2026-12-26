@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 from time import monotonic
 
-import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QShortcut, QCursor
@@ -12,26 +11,12 @@ from PySide6.QtWidgets import (QMenu, QMessageBox, QInputDialog, QFileDialog,
     QListWidget, QListWidgetItem, QDialog, QVBoxLayout, QLineEdit, QListView)
 
 from . import catalog, music
-from .motor import Mixer
-from .widgets import clock
+from .widgets import AUTO_HINT, clock
 
+NO_OUTPUT = "Нет аудиовыхода. Выберите устройство в «Выходы звука…» и перезапустите VELVYNIL."
 PROFILES = {"Digital": (0,0,0,0), "New Vinyl": (.0006,0,0,0),
             "Vintage": (.002,.022,1.3,.0007), "Old Record": (.005,.065,2,.003)}
 STYLES = ["Авто", "Плавное", "Клубное", "Энергичное", "Радио", "Минимальное вмешательство"]
-
-
-def preview(first, second, rate, style):
-    m = Mixer(rate)
-    m.style, m.volume, m.cross = style, 1., 0.
-    a,b = m.decks
-    a.load(first)
-    b.load(second)
-    m.queue(0)
-    plan = m.plan
-    a.pos = max(0.,plan.start-2)
-    a.play, a.v = True,1.
-    length = plan.start-a.pos+plan.length+2
-    return np.concatenate([m.render(2048) for _ in range(math.ceil(length*rate/2048))])
 
 
 def action(menu, title, fn, checked=None):
@@ -57,7 +42,7 @@ class Studio:
         self.fx = PROFILES[self.profile]
         self.inertia = 1.
         self.normal = self.limit = self.mechanics = self.grid = False
-        self.cinema = self.sleep = self.midi = self.job = None
+        self.cinema = self.sleep = self.midi = None
         self.last = [None,None]
         self.peak = 0
         self.filter = 0
@@ -118,6 +103,22 @@ class Studio:
         else:
             self.w.order.setCurrentIndex(music.Order.SMART)
 
+    def preview_hint(self):
+        w = self.w
+        if w.auto:
+            return AUTO_HINT
+        if not w.stream:
+            return NO_OUTPUT
+        if w.stream.recording:
+            return "Идёт запись сета. Выберите «Завершить запись»."
+        steps = []
+        for tag, deck in zip("AB", w.mixer.decks):
+            if not deck.audio:
+                steps.append(f"Загрузите трек на деку {tag}.")
+            elif deck.play:
+                steps.append(f"Остановите деку {tag}.")
+        return "\n".join(steps)
+
     def menu(self):
         w = self.w
         m = QMenu(w)
@@ -131,16 +132,17 @@ class Studio:
         action(m,"История прослушивания",lambda:QMessageBox.information(w,"Последние треки",
                "\n".join(Path(p).stem for p in self.data.get("history",[])[:20]) or "Пока пусто"))
         dj = m.addMenu("Умный DJ")
-        dj.setEnabled(not w.auto)
+        w.availability(dj.menuAction(), AUTO_HINT if w.auto else "", m)
         for i,label in enumerate(catalog.MOODS):
             action(dj,label,lambda i=i:self.mood(i),w.mood==i)
         style = m.addMenu("Стиль следующего перехода")
         for i,label in enumerate(STYLES):
             action(style,label,lambda i=i:setattr(w.mixer,"style",i),w.mixer.style==i)
-        action(m,"Прослушать переход A → B",self.listen).setEnabled(bool(w.stream and not w.auto and
-                not w.stream.recording and all(d.audio and not d.play for d in w.mixer.decks)))
+        listen = action(m,"Прослушать переход A → B",self.listen)
+        w.availability(listen, self.preview_hint(), m)
         action(m,"Остановить предпрослушивание",lambda:w.command("preview"))
-        action(m,"Завершить запись" if w.stream and w.stream.recording else "Записать сет…",self.record).setEnabled(bool(w.stream))
+        record = action(m,"Завершить запись" if w.stream and w.stream.recording else "Записать сет…",self.record)
+        w.availability(record, "" if w.stream else NO_OUTPUT, m)
         fx = m.addMenu("Винил · "+self.profile)
         for key in [*PROFILES,"Свой"]:
             action(fx,key,lambda k=key:self.vinyl(k),self.profile==key)
@@ -150,7 +152,9 @@ class Studio:
             action(m,label,lambda k=k:self.toggle(k),getattr(self,k))
         for i,d in enumerate(w.mixer.decks):
             sub = m.addMenu("Дека "+"AB"[i])
-            sub.setEnabled(bool(d.audio))
+            tag = "AB"[i]
+            reason = "" if d.audio else f"Дека {tag} пуста. Нажмите «{tag}» рядом с треком в фонотеке."
+            w.availability(sub.menuAction(), reason, m)
             if d.audio:
                 self.deck(sub,i,d)
         action(m,"Отключить наушники",lambda:self.phones(None))
@@ -195,8 +199,7 @@ class Studio:
             QMessageBox.warning(self.w,"MIDI",str(e))
 
     def listen(self):
-        a,b = self.w.mixer.decks
-        self.job = self.w.pool.submit(preview,a.audio,b.audio,self.w.mixer.rate,self.w.mixer.style)
+        self.w.command("preview", value=self.w.mixer.preview_plan())
 
     def record(self):
         stream = self.w.stream
@@ -216,7 +219,9 @@ class Studio:
         action(m,"Слушать в наушниках",lambda:self.phones(i))
         action(m,"33⅓ / 45 об/мин",lambda:self.change(i,"rpm",1.35 if d.rpm==1 else 1.),d.rpm>1)
         for n in (4,8,16,32):
-            action(m,f"Петля · {n} долей",lambda n=n:self.loop(i,n)).setEnabled(bool(d.audio.bpm))
+            item = action(m,f"Петля · {n} долей",lambda n=n:self.loop(i,n))
+            reason = "" if d.audio.bpm else "Темп трека не определён. Загрузите трек с известным BPM."
+            self.w.availability(item, reason, m)
         action(m,"Выйти из петли",lambda:self.change(i,"loop",None))
         marks = self.data.setdefault("cue",{}).setdefault(str(d.audio.track.path),{})
         for k in "1234":
@@ -280,13 +285,17 @@ class Studio:
                 w.table.selectRow(w.displayed.index(t))
         dlg.deleteLater()
 
+    def matches(self, track):
+        query = self.w.search.text().strip().casefold()
+        return not query or query in f"{track.path.name} {getattr(track, 'title', '')}".casefold()
+
     def filtered(self,index):
         from collections import Counter
         self.filter = index
         counts = Counter(str(t.path).casefold() for t in self.w.displayed)
         for row,t in enumerate(self.w.displayed):
             hide = (index==1 and str(t.path) not in self.data.get("stars",[])) or (index==2 and counts[str(t.path).casefold()]<2)
-            self.w.table.setRowHidden(row,hide)
+            self.w.table.setRowHidden(row,hide or not self.matches(t))
 
     def context(self,p):
         w = self.w
@@ -311,7 +320,10 @@ class Studio:
         m = QMenu(w)
         action(m,"Избранное",star,path in stars)
         for n,label in [(-1,"Выше"),(1,"Ниже"),(0,"Убрать из списка")]:
-            action(m,label,lambda n=n:edit(n)).setEnabled(not w.auto and (not n or w.order.currentIndex()==0))
+            reason = AUTO_HINT if w.auto else ""
+            if not reason and n and w.order.currentIndex() != 0:
+                reason = "Порядок задаёт программа. Выберите «По списку», чтобы перемещать треки."
+            w.availability(action(m,label,lambda n=n:edit(n)), reason, m)
         m.exec(QCursor.pos())
         m.deleteLater()
 
@@ -333,13 +345,6 @@ class Studio:
 
     def tick(self,now):
         w = self.w
-        if self.job and self.job.done():
-            job,self.job = self.job,None
-            try:
-                if w.stream and not w.stream.recording and not w.auto and not any(d.play for d in w.mixer.decks):
-                    w.stream.send("preview",value=job.result())
-            except Exception as exc:
-                w.mode.setText(str(exc))
         if self.midi:
             try:
                 for msg in self.midi.iter_pending():

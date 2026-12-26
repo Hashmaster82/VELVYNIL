@@ -30,23 +30,92 @@ void main(){
     gl_Position=vp*vec4(p,1);
 }
 """
+# Название, текстура, высота центра видимой полосы, свет слева и справа.
+ROOMS = (
+    ("Комната меломана", "collector", .34, (1.,.52,.19), (.32,.49,.89)),
+    ("Дождь за окном", "rain", .52, (.18,.46,1.), (.98,.54,.28)),
+    ("Японский джаз-бар", "kissa", .43, (1.,.38,.12), (.82,.29,.10)),
+    ("Ламповая студия", "studio", .51, (1.,.64,.25), (1.,.43,.21)),
+    ("Зал Hi-Fi", "hifi", .48, (1.,.89,.71), (.76,.69,.56)),
+    ("Ночной клуб", "club", .455, (.045,.66,1.), (1.,.055,.62)),
+    ("Советская квартира", "ussr", .395, (1.,.49,.155), (.28,.54,.95)),
+    ("Советский гараж", "garage", .55, (.22,.58,.91), (1.,.42,.105)),
+    ("Советская детская", "kids", .408, (1.,.87,.55), (.86,.55,.29)),
+    ("Чёрный фон", "black", 0., (.46,)*3, (.34,)*3),
+)
+ROOM_CLOCK = monotonic()
+
+# Один и тот же свет для фона и отражений на материалах.
+ROOM_LIGHT = """
+uniform int room;
+uniform vec2 lamps;
+uniform float phase;
+vec3 illuminate(vec3 rgb, vec2 st){
+    float side=smoothstep(.25,.75,st.x);
+    float gain=mix(lamps.x,lamps.y,side);
+    if(room==4){
+        // Мягкая движущаяся тень от окна.
+        float line=st.x-.48*st.y+.13*sin(phase*.19);
+        gain*=.78+.22*smoothstep(-.2,.12,sin(line*14.));
+    }
+    if(room==3){
+        float tubes=1.-smoothstep(.10,.19,min(st.x,1.-st.x));
+        gain+=tubes*.14*sin(phase*1.35+st.x*16.);
+    }
+    if(room==5){
+        // Прожекторы на балконе. Та же проекция попадает в отражения.
+        vec2 travel=vec2(st.x-.135,.854-st.x);
+        vec2 slope=vec2(1.12,.94)+.46*sin(phase*vec2(.52,.41)+vec2(0.,1.7));
+        vec2 dist=abs(st.y-vec2(.246,.279)-travel*slope);
+        vec2 spread=.012+.16*max(travel,vec2(0.));
+        vec2 beams=exp(-dist/spread)*smoothstep(vec2(0.),vec2(.045),travel)
+                    *(1.-smoothstep(vec2(.29),vec2(.62),travel));
+        rgb+=vec3(.02,.53,.78)*beams.x+vec3(.76,.025,.44)*beams.y;
+        vec2 ball=(st-vec2(.329,.467))*vec2(3.,1.);
+        float glitter=pow(max(0.,cos(74.*ball.x+phase*2.)*cos(83.*ball.y)),12.);
+        rgb+=vec3(.55,.68,.86)*glitter*(1.-smoothstep(.16,.19,length(ball)));
+    }
+    if(room==6){
+        // Закруглённый экран кинескопа на панораме и в отражениях.
+        vec2 tv=abs((st-vec2(.771,.455))/vec2(.043,.103));
+        float screen=1.-smoothstep(.87,1.,length(pow(tv,vec2(5.))));
+        float sweep=fract(st.y*4.7-phase*.29)-.5;
+        float glow=exp(-sweep*sweep*62.);
+        rgb+=vec3(.075,.12,.17)*screen*(glow+.38*sin(phase*2.1));
+    }
+    if(room==7){
+        // Тёплый ореол у верстака, в том числе на отражающих поверхностях.
+        vec2 delta=(st-vec2(.858,.198))*vec2(3.,1.);
+        rgb+=vec3(.21,.105,.022)*exp(-8.*dot(delta,delta))*lamps.y;
+    }
+    if(room==8){
+        // Тени от листвы за окном медленно смещаются по комнате.
+        vec2 leaf=st*vec2(46.,15.)+vec2(.54*sin(.86*phase),.31*cos(.62*phase));
+        float shade=sin(leaf.x+1.6*sin(leaf.y))+cos(leaf.y*1.7+.7*sin(leaf.x));
+        gain*=1.-.19*smoothstep(-.3,1.55,shade);
+    }
+    return rgb*gain;
+}
+"""
+
 FRAGMENT = """
 #version 330
 in vec3 p,n,radial,localPos;
 uniform float rimOffset;
 uniform sampler2D groove;
 uniform float rpmMode;
-uniform bool recordPart;
+uniform bool recordPart, matte;
 uniform vec4 shadowA, shadowB;
 in vec2 tex;
 uniform vec3 eye, base, leftLight, rightLight;
 uniform float metal, rough;
 uniform int kind;
-uniform sampler2D surface;
+uniform sampler2D surface, roomMap;
+""" + ROOM_LIGHT + """
 out vec4 color;
 vec3 light(vec3 N, vec3 V, vec3 L, vec3 tint, vec3 c){
     L=normalize(L);
-    float shine=pow(max(dot(N,normalize(V+L)),0.),mix(110.,5.,rough));
+    float shine=matte ? 0. : pow(max(dot(N,normalize(V+L)),0.),mix(110.,5.,rough));
     return tint*(c*max(dot(N,L),0.)*.52+shine*mix(vec3(.12),c+.18,metal));
 }
 void main(){
@@ -59,7 +128,7 @@ void main(){
     a+=light(N,V,vec3(-6,4,-4),leftLight*1.6,c);
     a+=light(N,V,vec3(6,3,-3),rightLight*1.4,c);
     vec3 r=reflect(-V,N);
-    a+=metal*(.06+c)*pow(abs(r.y),8.);
+    if(!matte) a+=metal*(.06+c)*pow(abs(r.y),8.);
     if(rpmMode>.5 && abs(p.z-1.65)<.025 && p.y>.727 && p.y<.745){
         float u = p.x-(p.x<0.?-3.37:3.37);
         if(abs(u+1.51)<.05)a=vec3(1.,.25,.02);
@@ -84,7 +153,19 @@ void main(){
         float grooves=.78+.22*sin(ring)*(1.-smoothstep(1.,3.,fwidth(ring)));
         float level = texture(groove,vec2(clamp((1.44-length(radial))/.84,0.,1.),.5)).r;
         a*=.84+.4*level;
-        a=.54*a+vec3(.26,.31,.41)*flare*(.12+c.r*16.)*grooves;
+        if(matte) a*=grooves;
+        else a=.54*a+vec3(.26,.31,.41)*flare*(.12+c.r*16.)*grooves;
+    }
+    if(!matte && (kind==2 || ((kind==0 || kind==1) && !recordPart))){
+        // Проекция отражённого луча на стену позади установки.
+        vec3 hit=p+r*clamp((p.z+6.)/max(.05,-r.z),0.,26.);
+        vec2 st=vec2(.5+hit.x/30.,.89-hit.y/12.);
+        float weight=smoothstep(-.12,.38,-r.z);
+        float lod=kind==2 ? 3.2 : 4.+rough*2.;
+        vec3 glow=illuminate(textureLod(roomMap,st,lod).rgb,st);
+        float fresnel=pow(1.-clamp(dot(N,V),0.,1.),3.);
+        float strength=kind==2 ? .115 : .038+.06*metal;
+        a+=glow*glow*weight*(strength+.11*fresnel);
     }
     if(kind==4){
         vec2 edge=min(tex,1.-tex);
@@ -119,8 +200,7 @@ in vec2 uv;
 uniform sampler2D panorama;
 uniform vec2 scale;
 uniform float side, crop;
-uniform int theme;
-uniform float age;
+""" + ROOM_LIGHT + """
 float hash(vec2 p){return fract(sin(dot(p,vec2(74.5,123.7)))*25345.34);}
 float noise2(vec2 p){
     vec2 f=fract(p),i=floor(p);
@@ -134,80 +214,35 @@ void main(){
     vec2 sampleUV=vec2(.5+pos.x,crop+pos.y);
     vec3 scene=texture(panorama,sampleUV).rgb;
     vec2 q=vec2(pos.x,1.-uv.y);
-    if(theme==3 || theme==6){
-        vec2 pane=vec2(q.x*110.,q.y*9.-age*1.5);
-        pane.y+=hash(vec2(floor(pane.x),1.))*80.;
-        float rain=pow(max(0.,1.-abs(fract(pane.x)-.5)*4.),2.)*pow(fract(pane.y),12.);
-        scene=theme==3 ? scene*vec3(.54,.67,.92) : scene*vec3(1.3,.3,1.25);
-        scene+=rain*vec3(.22,.26,.4);
-        if(theme==3){
-            scene+=vec3(.32,.14,.04)*exp(-length(q-vec2(-.32,.1))*8.);
-            if(abs(fract(q.x*4.+.5)-.5)<.017)scene*=.07;
-        }else{
-            for(int j=0;j<10;j++){
-                float x=hash(vec2(j,3.))-.5;
-                float h=hash(vec2(j,2.))*.36;
-                vec2 d=abs(q-vec2(x,h));
-                scene+=mix(vec3(.08,.4,.91),vec3(.9,.04,.42),float(j%2))*exp(-70.*d.x-10.*d.y);
-            }
+    if(room==1){
+        // Независимые дорожки капель на стекле.
+        for(int layer=0;layer<2;layer++){
+            vec2 grid=sampleUV*vec2(183.,8.)*(1.+float(layer)*.56);
+            float seed=hash(vec2(floor(grid.x),float(layer)));
+            grid.y-=phase*(.32+seed*1.25)+seed*53.;
+            vec2 drop=fract(grid)-.5;
+            drop.x+=.21*sin(seed*24.+phase*.65);
+            drop.y*=4.;
+            float wet=(1.-smoothstep(.04,.28,length(drop)))*step(.38,seed);
+            scene=mix(scene,texture(panorama,sampleUV+drop*.036).rgb+.17,wet);
+            scene+=.075*(1.-smoothstep(.0,.09,abs(drop.x)))*step(.38,seed)
+                   *smoothstep(-1.8,-.18,drop.y)*(1.-smoothstep(-.1,.13,drop.y));
         }
     }
-    if(theme==4){
-        vec2 cell=q*vec2(162.,4.);
-        float t=hash(floor(cell));
-        vec2 f=fract(cell);
-        scene=mix(vec3(.065,.025,.015),vec3(.68,.37,.19),t*t);
-        if(f.x<.15 || f.y<.08+t*.17)scene*=.16;
-        if(f.y>.92)scene=vec3(.20,.095,.05);
-        scene*=.45+.6*pow(abs(sin(q.x*11.)),4.);
-        if(abs(fract(q.x*6.+.5)-.5)<.02) scene=vec3(.1,.056,.03);
-        if(f.y>.955) scene+=vec3(.36,.15,.04);
-        if(t>.6 && f.y>.64 && f.y<.70)scene+=vec3(.27,.18,.1);
-        vec2 lamp=vec2(abs(q.x)-.3,q.y-.135);
-        float d=length(lamp*vec2(1.9,1.));
-        scene+=vec3(.81,.39,.12)*exp(-9.*d);
-        if(lamp.y<0. && abs(lamp.x)<.001)scene*=.1;
-        if(d<.063 && lamp.y<.003)scene=vec3(.18,.095,.05)+vec3(.4,.23,.12)*pow(d/.063,8.);
-        if(d<.032 && lamp.y>=.003)scene=vec3(1.45,1.1,.62);
+    if(room==2){
+        float haze=noise2(sampleUV*vec2(9.,4.)+vec2(phase*.095,phase*.05));
+        scene+=vec3(.12,.083,.049)*haze*haze;
     }
-    if(theme==5){
-        vec2 sky=q+vec2(age*.001,0.);
-        float stars=step(.996,hash(floor(sky*450.)));
-        scene=vec3(.016,.027,.078)+stars*.7+vec3(.08,.08,.18)*exp(-12.*abs(q.y+q.x*.6-.23));
-        vec2 p=(q-vec2(.21,.23))*vec2(1.9,1.);
-        float r=length(p);
-        if(r<.19)scene=vec3(.19,.46,.78)*max(0.,.25-p.x*4.-p.y*2.)*(.81+.15*sin(p.y*113.+sin(p.x*26.+age*.1)));
-        scene+=vec3(.12,.37,.68)*exp(-115.*abs(r-.19));
+    if(room==0 || room==3 || room>=6){
+        vec2 dust=sampleUV*vec2(82.,19.)+vec2(.15*sin(phase*.32),phase*.23);
+        float seed=hash(floor(dust));
+        vec2 mote=fract(dust)-.5+.23*sin(vec2(phase*.6,phase*.28)+seed*73.);
+        scene+=vec3(.44,.31,.16)*step(.93,seed)*(1.-smoothstep(.01,.085,length(mote)));
     }
-    if(theme==7){
-        vec2 brick=q*vec2(9.,14.);
-        brick.x+=.5*mod(floor(brick.y),2.);
-        vec2 edge=abs(fract(brick)-.5);
-        float mortar=smoothstep(.41,.49,max(edge.x,edge.y));
-        float grain=noise2(q*vec2(135.,340.));
-        scene=vec3(.34,.13,.055)*(.5+.5*hash(floor(brick)))*(.5+.5*grain)*(1.-.72*mortar);
-        if(abs(q.x)<.355 && q.y>.024){
-            vec2 fire=vec2(q.x*2.8,(.40-q.y)*2.7);
-            vec2 f=fire*vec2(7.,2.)-vec2(0.,age*1.7);
-            f.x+=noise2(f*.74)*1.4;
-            float h=noise2(f)*.64+noise2(f*2.1)*.36+noise2(f*5.1)*.22;
-            float flame=1.4*h-fire.y-.45*abs(fire.x)-.15;
-            scene=vec3(.055,.016,.009)+vec3(.41,.087,.008)*exp(-abs(flame)*3.);
-            scene+=vec3(.89,.29,.022)*smoothstep(.02,.15,flame);
-            scene+=vec3(.34,.62,.33)*smoothstep(.18,.53,flame);
-            for(int j=0;j<4;j++){
-                float signX=mod(float(j),2.)*2.-1.;
-                vec2 logPos=vec2(q.x-signX*.13,q.y-.34-.06*float(j/2)+signX*q.x*.22);
-                float wood=length(logPos*vec2(4.8,26.));
-                if(wood<1.)scene=vec3(.28,.072,.015)*grain+vec3(.7,.23,.03)*pow(wood,7.);
-            }
-        }
-        scene+=vec3(.19,.055,.01)*exp(-7.*abs(q.y-.29));
-    }
-    if(theme==8)scene=vec3(.006);
-    float fade=1.-smoothstep(.61,1.,sampleUV.y);
-    fade*=1.-smoothstep(.16,.72,1.-uv.y);
-    color=vec4(mix(vec3(.018,.021,.038),scene,.84*fade),1.);
+    scene=illuminate(scene,sampleUV);
+    float shade=(1.-smoothstep(.68,1.,sampleUV.y))*(1.-smoothstep(.21,.72,q.y));
+    color=vec4(mix(vec3(.024,.021,.023),scene,.87*shade),1.);
+
 }
 """
 
@@ -282,11 +317,7 @@ class Scene:
         self.shader = self.ctx.program(vertex_shader=VERTEX, fragment_shader=FRAGMENT)
         self.sky = self.ctx.program(vertex_shader=SKY_VERTEX, fragment_shader=SKY)
         self.triangle = self.ctx.vertex_array(self.sky, [])
-        self.backgrounds = []
-        for name in ("club.jpg", "rooftop.jpg", "orbit.jpg"):
-            tex = self.texture((ASSETS/name).read_bytes())
-            tex.repeat_x = tex.repeat_y = False
-            self.backgrounds.append(tex)
+        self.rooms = {}
         self.grooves = [self.ctx.texture((480,1),1,bytes(480)) for _ in range(2)]
         self.waves = [None,None]
         self.covers = [None, None]
@@ -358,38 +389,53 @@ class Scene:
         for root in g["scenes"][0]["nodes"]:
             visit(root, g["nodes"][root]["name"], "", np.zeros(3))
 
-    def draw(self, fbo, size, vp, eye, mixer, focus, place, records, side_offset=0, pair_aspect=0):
-        ctx, shader = self.ctx, self.shader
-        ctx.detect_framebuffer(fbo).use()
-        ctx.viewport = (0, 0, *size)
-        ctx.clear()
-        ctx.disable(gl.DEPTH_TEST)
-        # На двух экранах масштаб общий, даже если у окон разные пропорции.
-        theme = place
-        place = (0,1,2,1,0,2,1,0,2)[theme]
-        background = self.backgrounds[place]
-        time = monotonic()%3600
-        self.sky["theme"] = theme
-        self.sky["age"] = time
-        shader["groove"] = 1
+    def draw_room(self, room, name, horizon, size, side_offset, pair_aspect):
+        shader = self.shader
+        if room not in self.rooms:
+            tex = self.texture((ASSETS/f"room-{name}.png").read_bytes())
+            tex.repeat_x = tex.repeat_y = False
+            self.rooms[room] = tex
+        background = self.rooms[room]
+        phase = monotonic()-ROOM_CLOCK
+        lamps = (1+.15*math.sin(.39*phase+room)+.045*math.sin(.83*phase),
+                 1+.16*math.sin(.31*phase+1.7)+.04*math.sin(.72*phase))
+        if name == "ussr":
+            # Голубой отсвет меняется вместе с яркостью телевизора.
+            lamps = lamps[0], 1+.14*math.sin(phase*2.1)+.08*math.sin(phase*.77)
+        elif name == "garage":
+            lamps = .96+.12*math.sin(phase*.45), 1+.11*math.sin(phase*.72)+.035*math.sin(phase*3.2)
+        for program in (shader, self.sky):
+            program["lamps"] = lamps
+            program["phase"] = phase
+        background.use(2)
+        shader["roomMap"] = 2
+        shader["room"] = self.sky["room"] = room
         background.use()
         aspect = size[0]/size[1]
         width = max(1.9, pair_aspect or aspect)
         scale_y = background.width/background.height/width
         self.sky["scale"] = aspect/width, scale_y
         self.sky["side"] = side_offset
-        # Над тонармами оставляем зрителей, крыши и линию атмосферы.
-        self.sky["crop"] = max(0., (.66, .50, .33)[place] - (.20, .14, .15)[place]*scale_y)
+        self.sky["crop"] = max(0., horizon-.14*scale_y)
         self.triangle.render(vertices=3)
+        return lamps
+
+    def draw(self, fbo, size, vp, eye, mixer, focus, place, records, side_offset=0, pair_aspect=0):
+        ctx, shader = self.ctx, self.shader
+        ctx.detect_framebuffer(fbo).use()
+        ctx.viewport = (0, 0, *size)
+        ctx.clear(alpha=1.)
+        ctx.disable(gl.DEPTH_TEST)
+        _, name, horizon, left, right = ROOMS[place]
+        matte = name == "black"
+        shader["matte"] = matte
+        shader["groove"] = 1
+        lamps = (1., 1.) if matte else self.draw_room(place, name, horizon, size, side_offset, pair_aspect)
         ctx.enable(gl.DEPTH_TEST)
         shader["vp"].write(vp.T.astype("f").tobytes())
         shader["eye"] = tuple(eye)
-        shader["leftLight"] = [(.29,.42,1), (.4,.55,1), (.21,.65,1)][place]
-        shader["rightLight"] = [(1,.20,.54), (1,.55,.23), (.38,.85,1)][place]
-        if theme>=3:
-            tint = [(.88,.5,.20),(.94,.44,.21),(.25,.58,.99),(.95,.11,.5),(1.,.31,.08),(.65,.7,.78)][theme-3]
-            shader["leftLight"] = tuple(k*(1+.12*math.sin(time*.6)) for k in tint)
-            shader["rightLight"] = tint[::-1] if theme in (3,5,6) else tint
+        shader["leftLight"] = tuple(k*lamps[0] for k in left)
+        shader["rightLight"] = tuple(k*lamps[1] for k in right)
         motion = {"Cross": ((mixer.cross-.5)*1.1, 0, 0)}
         leds = {}
         for i, d in enumerate(mixer.decks):

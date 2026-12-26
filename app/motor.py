@@ -68,8 +68,8 @@ class Deck:
         self.held = False
         self.play = bool(self.audio)
 
-    def recover(self, seconds):
-        self.initial_speed, self.elapsed = self.speed, 0.
+    def recover(self, seconds, delay=0.):
+        self.initial_speed, self.elapsed = self.speed, -delay
         self.recovery = seconds
         self.returning = seconds > 0 and self.speed != 1
 
@@ -78,7 +78,7 @@ class Deck:
         self.monitor = None
         if self.returning:
             self.elapsed += n/rate
-            t = min(1., self.elapsed/self.recovery)
+            t = clamp(self.elapsed/self.recovery, 0., 1.)
             self.speed = 1+(self.initial_speed-1)*(1-t)**2*(1+2*t)
             self.returning = t < 1
         drag = self.held and self.target is not None
@@ -178,6 +178,31 @@ class Mixer:
         self._fade_left = 0
         self.plan = self.finished = None
 
+    @property
+    def visible(self):
+        return self.preview or self
+
+    def preview_plan(self):
+        a, b = self.decks
+        plan = transition(a.audio, b.audio, 0., 1., style=self.style)
+        if plan.bars:
+            plan.plan_recovery(b.audio.mix)
+        return plan
+
+    def start_preview(self, plan):
+        # У копии свои иглы, фильтры и фейдеры. Общие только исходные записи.
+        p = Mixer(self.rate)
+        for deck, source in zip(p.decks, self.decks):
+            deck.load(source.audio)
+        p.volume, p.cross = 1., 0.
+        p.schedule(0, plan)
+        a, b = p.decks
+        a.pos = max(0., plan.start-2)
+        a.play, a.v = True, 1.
+        b.pos = plan.cue
+        p.remaining = round((plan.start-a.pos+plan.length+2)*self.rate)
+        self.preview = p
+
     def fade_to(self, balance):
         """Смена вида сразу двигает ползунок, звук следует за ним за 20 мс."""
         with self.lock:
@@ -205,6 +230,8 @@ class Mixer:
         a, b = self.decks[i], self.decks[1-i]
         speed = 1 if a.returning else a.speed
         plan = transition(a.audio, b.audio, a.pos, speed, reserve*max(1., a.speed), self.style)
+        if plan.bars:
+            plan.plan_recovery(b.audio.mix)
         self.schedule(i, plan)
 
     def schedule(self, i, plan):
@@ -213,7 +240,7 @@ class Mixer:
         # На короткой записи возврат питча должен завершиться до новой фразы.
         available = (plan.start-a.pos)/max(1., a.speed)
         if a.returning and available < a.recovery-a.elapsed:
-            a.recover(available)
+            a.recover(min(available, a.recovery-max(0., a.elapsed)))
 
     def automate(self, n):
         m = self.plan
@@ -249,13 +276,20 @@ class Mixer:
             a.play, a.v = False, 0
             a.bass = b.bass = 1
             if m.bars:
-                b.recover(8*m.length*m.ratio/m.bars)
+                b.recover(m.recovery_duration or 36., m.recovery_delay/b.speed)
             self.plan = None
         return out
 
     def render(self, n):
         with self.lock:
-            out = self.automate(n) if self.plan else None
+            p = self.preview
+            if p:
+                out = p.render(n)
+                p.remaining -= n
+                if p.remaining <= 0:
+                    self.preview = None
+            else:
+                out = self.automate(n) if self.plan else None
             if out is None:
                 balance = self._balance(n)
                 out = np.zeros((n, 2), dtype="float32")
@@ -263,18 +297,13 @@ class Mixer:
                     y = deck.process(n, self.rate)
                     if y is not None:
                         out += y*np.cos((balance-i)*math.pi/2)
-            for d in self.decks:
+            for d in (() if p else self.decks):
                 if d.click > 0:
                     t = np.arange(n)/self.rate
                     out += (.055*np.exp(-170*t)*np.sin(4900*t))[:,None]
                     d.click = 0
                 if d.mechanics and d.v:
                     out += (.0008*np.sin(2*math.pi*50*(d.pos+np.arange(n)/self.rate))*min(1,abs(d.v)))[:,None]
-            if self.preview:
-                source, offset = self.preview
-                chunk = source[offset:offset+n]
-                out[:len(chunk)] = chunk
-                self.preview = (source,offset+n) if offset+n<len(source) else None
             out *= self.volume
             self.over |= bool(np.max(np.abs(out))>=1)
             if self.limiter:

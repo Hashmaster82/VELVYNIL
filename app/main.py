@@ -7,18 +7,19 @@ import random
 import sys
 from time import monotonic
 
-from PySide6.QtCore import Qt, QTimer, QSize, QSignalBlocker
+from PySide6.QtCore import Qt, QEvent, QTimer, QSize, QSignalBlocker
 from PySide6.QtGui import QIcon, QImage, QPixmap, QSurfaceFormat, QShortcut
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHeaderView,
-    QLabel, QMenu, QMessageBox, QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QToolTip, QComboBox, QFileDialog, QHeaderView,
+    QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import VERSION, music, catalog
 from .studio import Studio
-from .change import Change, CYCLE, HALF, resting
+from .change import Change, CYCLE, HALF, resting, cue_motion, ease
 from .motor import Mixer, clamp
 from .output import AudioOutput, apply, shared_audio
 from .view import LeftView, View
-from .widgets import STYLE, Panel, button, clock, line, screen_button, slider, sync
+from .scene import ROOMS
+from .widgets import AUTO_HINT, STYLE, Panel, button, clock, line, screen_button, slider, sync
 
 LAYOUT = Path(__file__).resolve().parents[1]/".velvynil-layout"
 
@@ -52,10 +53,19 @@ class LibraryTable(QTableWidget):
         super().__init__(0, 6)
         self.ui = window
 
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Delete and not event.modifiers():
+            if not event.isAutoRepeat():
+                self.ui.remove_selected()
+            return
+        super().keyPressEvent(event)
+
     def movable(self, e):
         return e.source() is self and not self.ui.auto and self.ui.order.currentIndex()==0
 
     def dragEnterEvent(self,e):
+        if self.ui.auto and e.source() is self and e.type() == QEvent.DragEnter:
+            QToolTip.showText(self.viewport().mapToGlobal(e.position().toPoint()), AUTO_HINT, self)
         if self.movable(e) or e.mimeData().hasUrls():
             e.acceptProposedAction()
         else:
@@ -141,16 +151,16 @@ class Window(QWidget):
         logo = QLabel("VELVYNIL")
         logo.setObjectName("logo")
         place = QComboBox()
-        place.addItems(["Ночной клуб", "Крыша города", "Орбитальная станция",
-                        "Rainy Loft","Listening Bar","Deep Space","Neon Tokyo","Fireplace","Black Studio"])
+        place.addItems([room[0] for room in ROOMS])
         place.currentIndexChanged.connect(self.world)
+        place.setCurrentIndex(place.findText("Ночной клуб"))
         try:
             settings = LAYOUT if LAYOUT.exists() else LAYOUT.with_name(".spindeck-layout")
             layout = clamp(int(settings.read_text()), -50, 50)
         except (ValueError, OSError):
             layout = 0
         self.scale = slider(-50, 50, layout, self.arrange, "Вертушки / треклист")
-        self.scale.setFixedWidth(120)
+        self.scale.setFixedWidth(76)
         self.mixer.volume = .68
         volume = slider(0, 100, 68, lambda v: setattr(self.mixer, "volume", v/100), "Громкость")
         volume.setFixedWidth(84)
@@ -166,11 +176,16 @@ class Window(QWidget):
         self.exit_vinyl.move(12, 12)
         self.exit_vinyl.adjustSize()
         self.exit_vinyl.hide()
-        self.dual_button = button("2 монитора", self.monitor_menu)
+        self.dual_button = button("2 экрана", self.monitor_menu)
         self.dual_button.setToolTip("Выбрать раскладку на двух мониторах")
-        self.top.setLayout(line(logo, place, self.dual_button, None, self.vinyl_button, "Винил", self.scale,
-                                "Список", self.list_button, "   Громкость", volume,
-                                self.options, button("?", self.help)))
+        toolbar = line()
+        toolbar.addLayout(line(logo, self.dual_button, place, None), 1)
+        toolbar.addLayout(line(button("Дека A", lambda: self.solo(0), "angle"),
+                               button("Общий вид", self.reset_camera, "overview"),
+                               button("Дека B", lambda: self.solo(1), "angle")))
+        toolbar.addLayout(line(None, self.vinyl_button, self.scale, self.list_button,
+                               "Громкость", volume, self.options, button("?", self.help)), 1)
+        self.top.setLayout(toolbar)
         root.addWidget(self.top)
         root.addWidget(self.view, 1)
         self.bottom = QWidget()
@@ -187,10 +202,10 @@ class Window(QWidget):
         mix = QWidget()
         center = QVBoxLayout(mix)
         center.setContentsMargins(6, 2, 6, 2)
-        center.addLayout(line(button("Дека A", lambda: self.solo(0)),
-                              button("Общий вид", self.reset_camera),
-                              button("Дека B", lambda: self.solo(1))))
+        mix.setMinimumWidth(188)
         self.cross = slider(0, 1000, 500, self.balance, "Кроссфейдер")
+        self.cross.setObjectName("cross")
+        self.cross.setMinimumHeight(26)
         center.addLayout(line("A", self.cross, "B"))
         self.toggle = button("Автосведение", self.automix)
         self.toggle.setCheckable(True)
@@ -204,15 +219,26 @@ class Window(QWidget):
         self.order.currentIndexChanged.connect(self.rows)
         self.order.currentIndexChanged.connect(self.order_changed)
         self.count = QLabel()
+        self.count.setObjectName("library")
+        self.search = QLineEdit()
+        self.search.setObjectName("search")
+        self.search.setPlaceholderText("Поиск по фонотеке")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(370)
+        self.search.textChanged.connect(lambda: self.studio.filtered(self.studio.filter))
         self.mode = QLabel()
         self.mode.setObjectName("muted")
-        self.save_button = button("Сохранить плейлист", self.save)
-        self.open_button = button("Загрузить плейлист", lambda: self.open_files(True))
-        self.clear_button = button("Очистить", self.clear_playlist)
-        self.clear_button.setToolTip("Очистить плейлист, оставив треки на деках")
-        col.addLayout(line(self.count, self.order, self.mode, None, self.clear_button, self.save_button,
-            self.open_button,
-            button("Демосет", self.demo), button("＋ Музыка", lambda: self.open_files(False), "primary")))
+        playlists = button("Плейлист", lambda: None)
+        playlists.setStyleSheet("padding:6px 18px 6px 10px")
+        self.playlist_menu = menu = QMenu(playlists)
+        playlists.setMenu(menu)
+        menu.addAction("Открыть…", lambda: self.open_files(True))
+        self.save_action = menu.addAction("Сохранить как…", self.save)
+        menu.addAction("Демосет", self.demo)
+        menu.addSeparator()
+        self.clear_action = menu.addAction("Очистить", self.clear_playlist)
+        col.addLayout(line(self.count, self.search, self.mode, None, self.order, playlists,
+            button("＋ Добавить", lambda: self.open_files(False), "primary")))
         self.tempo_progress = QProgressBar()
         self.tempo_progress.setAlignment(Qt.AlignCenter)
         self.tempo_progress.setFormat("Анализ BPM   ·   %v из %m   ·   %p%")
@@ -222,19 +248,22 @@ class Window(QWidget):
         self.table = LibraryTable(self)
         self.table_max_height = self.table.maximumHeight()
         self.table.setShowGrid(False)
+        self.table.setToolTip("Shift — диапазон · Delete — убрать из списка · Двойной щелчок — играть на A")
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setSelectionMode(QTableWidget.ExtendedSelection)
+        self.table.cellDoubleClicked.connect(self.play_row)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setDragEnabled(True)
         self.table.setDragDropMode(QTableWidget.DragDrop)
         self.table.setAcceptDrops(True)
         self.table.setDefaultDropAction(Qt.CopyAction)
-        self.table.setIconSize(QSize(48, 48))
+        self.table.setIconSize(QSize(38, 38))
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.verticalHeader().setDefaultSectionSize(46)
         header = self.table.horizontalHeader()
-        header.hide()
+        self.table.setHorizontalHeaderLabels(["№", "Трек", "Темп", "Время", "A", "B"])
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         for i, width in enumerate([46, 400, 110, 80, 54, 54]):
             self.table.setColumnWidth(i, width)
@@ -253,7 +282,7 @@ class Window(QWidget):
             "Тяните ручки микшера вверх и вниз. Двойной щелчок сбрасывает настройку.\n\n"
             "Тяните фон для поворота камеры, колесо меняет масштаб. "
             "Значки у ползунка разворачивают вертушки или список с волнами. Esc — назад.\n\n"
-            "«2 монитора» — установка и управление на разных экранах или панорама "
+            "«2 экрана» — установка и управление на разных экранах или панорама "
             "с микшером по центру. Esc на любом экране возвращает обычное окно.\n\n"
             "Перед автосведением выберите порядок. Изменение темпа, баланса или позиции "
             "отключает автоматику. Плейлисты хранят пути к MP3.")
@@ -275,7 +304,7 @@ class Window(QWidget):
     def monitor_menu(self):
         screens = sorted(self.screen().virtualSiblings(), key=lambda s: s.geometry().center().x())
         if len(screens) < 2:
-            QMessageBox.information(self, "2 монитора",
+            QMessageBox.information(self, "2 экрана",
                 "Подключите второй монитор и выберите «Расширить» в настройках экрана Windows.")
             return
         menu = QMenu(self)
@@ -293,7 +322,8 @@ class Window(QWidget):
         choices = {}
         for left, right in [default, *pairs]:
             if len(screens) > 2:
-                menu.addAction(f"{left.name()}  →  {right.name()}").setEnabled(False)
+                heading = menu.addAction(f"{left.name()}  →  {right.name()}")
+                self.availability(heading, "Это пара экранов. Выберите одну из двух раскладок под ней.", menu)
             for mode, title in (("desk", "Установка слева · Управление справа"),
                                 ("pair", "Панорама сверху · Микшер по центру")):
                 choices[menu.addAction(title)] = mode, left, right
@@ -362,12 +392,30 @@ class Window(QWidget):
             self.table.setMaximumHeight(self.table_max_height)
         else:
             self.table.setFixedHeight(round(clamp(h*(.28+self.scale.value()*.0052), 42, max(42,h-430))))
-        compact = self.width() < 1240
-        self.save_button.setText("Сохранить" if compact else "Сохранить плейлист")
-        self.open_button.setText("Открыть" if compact else "Загрузить плейлист")
+        self.search.setMinimumWidth(130 if self.width() < 1120 else 220)
 
     def resizeEvent(self, event):
         self.resize_list()
+
+    def availability(self, item, reason, menu=None):
+        """Для заблокированной команды указываем причину и способ её включить."""
+        item.setProperty("disabledHint", reason)
+        item.setEnabled(not reason)
+        if reason:
+            (menu or item).installEventFilter(self)
+
+    def eventFilter(self, widget, event):
+        if event.type() in (QEvent.ToolTip, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            pos = event.pos() if event.type() == QEvent.ToolTip else event.position().toPoint()
+            menu = isinstance(widget, QMenu)
+            item = widget.actionAt(pos) if menu else widget
+            reason = item.property("disabledHint") if item and not item.isEnabled() else None
+            if reason:
+                if event.type() != QEvent.MouseButtonPress:
+                    rect = widget.actionGeometry(item) if menu else widget.rect()
+                    QToolTip.showText(widget.mapToGlobal(pos), reason, widget, rect, 3500)
+                return True
+        return super().eventFilter(widget, event)
 
     def command(self, op, i=0, value=None):
         apply(self.mixer, op, i, value)
@@ -403,7 +451,7 @@ class Window(QWidget):
             self.was_maximized = self.isMaximized()
         pair = self.screen_mode == "pair"
         desk = self.screen_mode == "desk"
-        self.scale.setEnabled(not desk)
+        self.availability(self.scale, "Вертушки на другом экране. Нажмите Esc, чтобы вернуться к одному экрану." if desk else "")
         self.resize_list()
         if vinyl or pair:
             self.layout().setContentsMargins(0, 0, 0, 0)
@@ -439,6 +487,8 @@ class Window(QWidget):
         self.view.reset()
 
     def manual(self, ending=False):
+        if self.mixer.preview:
+            self.command("preview")
         if not ending:
             self.changes = [None, None]
         if self.auto:
@@ -446,7 +496,7 @@ class Window(QWidget):
             self.waiting_tempo = False
             self.command("cancel")
             self.cancel_loading()
-            self.order.setEnabled(True)
+            self.availability(self.order, "")
             self.toggle.setChecked(False)
             self.mode.clear()
             if self.focus is not None:
@@ -454,6 +504,9 @@ class Window(QWidget):
                 self.command("fade", value=self.focus)
 
     def play(self, i):
+        if self.mixer.preview:
+            self.command("preview")
+            return
         self.manual()
         d = self.mixer.decks[i]
         if d.audio:
@@ -485,6 +538,21 @@ class Window(QWidget):
         self.pending[i] = self.pool.submit(shared_audio if self.stream else music.Audio, track), action, track
         self.mode.setText("Загрузка…")
 
+    def remove_selected(self):
+        removed = {id(self.displayed[i.row()]) for i in self.table.selectionModel().selectedRows()
+                   if not self.table.isRowHidden(i.row())}
+        if not removed:
+            return
+        self.manual()
+        self.library = [t for t in self.library if id(t) not in removed]
+        self.remaining = iter(())
+        self.rows()
+
+    def play_row(self, row, column):
+        if column < 4:
+            self.manual()
+            self.load(0, self.displayed[row], "play_a")
+
     def choose(self, i, track):
         self.manual()
         self.load(i, track)
@@ -497,7 +565,7 @@ class Window(QWidget):
         self.changes = [None, None]
         self.command("reset")
         self.auto = True
-        self.order.setEnabled(False)
+        self.availability(self.order, AUTO_HINT)
         self.cancel_loading()
         self.waiting_tempo = self.tempo_job is not None
         if not self.waiting_tempo:
@@ -538,6 +606,7 @@ class Window(QWidget):
 
     def scan_rows(self):
         # Ограничиваем очередь миниатюр и оставляем оба потока дек свободными.
+        changed = False
         for row, future in list(self.scans.items()):
             if not future.done():
                 continue
@@ -554,6 +623,9 @@ class Window(QWidget):
                 track.icon = QIcon(QPixmap.fromImage(image))
                 track.info = ("—", duration)
             self.mark_row(row, track)
+            changed = True
+        if changed and self.search.text():
+            self.studio.filtered(self.studio.filter)
         while len(self.scans) < 16:
             row = next(self.unread, None)
             if row is None:
@@ -625,7 +697,7 @@ class Window(QWidget):
                 self.mark()
                 self.mode.setText("Ошибка MP3")
                 self.mode.setToolTip(str(exc))
-                if action:
+                if action in ("queue", "start"):
                     self.advance(i, action)
                 continue
             track.issue = None
@@ -652,7 +724,9 @@ class Window(QWidget):
                 self.mode.setText(f"Переход · {bars} т." if bars else "Плавный переход")
             else:
                 self.mode.clear()
-            if action == "start":
+            if action == "play_a":
+                self.command("start", 0)
+            elif action == "start":
                 self.start_auto(i)
             self.mark()
         if self.auto and not self.waiting_tempo:
@@ -667,8 +741,11 @@ class Window(QWidget):
                     self.changes[self.side] = Change(d, monotonic())
                     self.manual(ending=True)
         now = monotonic()
+        m = m.visible
         for i, d in enumerate(m.decks):
             change = self.changes[i]
+            if self.mixer.preview:
+                change = None
             if change and d.play:
                 self.changes[i] = change = None
             self.records[i] = change.sample(d, now) if change else resting(d)
@@ -681,10 +758,24 @@ class Window(QWidget):
         dt, self.frame_time = now-self.frame_time,now
         for i,d in enumerate(m.decks):
             r = self.records[i]
-            if not self.changes[i]:
+            change = self.changes[i]
+            if (self.auto and not self.mixer.preview and m.plan and not m.plan.active
+                    and i != m.side and not d.play and not d.held
+                    and (not change or change.elapsed(now) >= CYCLE)):
+                active = m.decks[m.side]
+                remaining = m.plan.start-active.pos
+                # При поздней смене даём игле опуститься до начала подводки.
+                settled = ease((change.elapsed(now)-CYCLE)/(.4*change.scale)) if change else 1.
+                cue_motion(r, m.plan.cue, d.duration, remaining, active.speed, settled)
+                # Под рукой диджея винил проскальзывает по вращающемуся диску.
+                self.platters[i] += dt*settled*ease((4.6-remaining)/.25)
+            elif self.mixer.preview or not change:
                 if self.stream and d.play and not d.held and not d.loop:
                     r.spin = clamp(d.pos+d.v*(.02-self.stream.latency),0,d.duration)
                     r.fraction = r.spin/(d.duration or 1)
+                if self.mixer.preview:
+                    r.platter = r.spin
+                    continue
                 if d.held and d.play:
                     self.platters[i] += dt*d.speed*d.rpm
                 else:
@@ -698,13 +789,10 @@ class Window(QWidget):
                 self.records[i].lift = .09
                 self.records[i].fraction = fraction
         self.studio.tick(now)
-        pose = (*self.records, m.cross, *[(id(d.audio), d.pos, d.speed, d.level, tuple(d.knobs), round(d.meter, 3))
-                           for d in m.decks])
-        if getattr(self, "pose", None) != pose or self.view.place>=3 or any(d.held for d in m.decks):
-            self.view.update()
-            if self.dual_screens:
-                self.left_view.update()
-            self.pose = pose
+        # Освещение сцен продолжает меняться и на паузе.
+        self.view.update()
+        if self.dual_screens:
+            self.left_view.update()
 
     def demo(self):
         if not any(t.demo for t in self.library):
@@ -788,9 +876,10 @@ class Window(QWidget):
         self.displayed = tracks
         self.table.clearSelection()
         self.count.setText(f"Фонотека  ·  {len(self.library)}")
-        self.save_button.setEnabled(bool(self.library))
-        self.clear_button.setEnabled(bool(self.library))
-        self.toggle.setEnabled(bool(self.library) or self.auto)
+        empty = "" if self.library else "Фонотека пуста. Нажмите «＋ Добавить» или откройте плейлист."
+        self.availability(self.save_action, empty, self.playlist_menu)
+        self.availability(self.clear_action, empty, self.playlist_menu)
+        self.availability(self.toggle, "" if self.auto else empty)
         self.table.setRowCount(len(self.library))
         for row, t in enumerate(self.displayed):
             self.table.setItem(row, 0, QTableWidgetItem(f"  {row+1:02}"))
@@ -801,7 +890,6 @@ class Window(QWidget):
                 b.setCheckable(True)
                 self.table.setCellWidget(row, 4+i, b)
         self.mark()
-        self.studio.filtered(self.studio.filter)
         for future in self.scans.values():
             future.cancel()
         self.scans.clear()
@@ -811,6 +899,7 @@ class Window(QWidget):
     def mark(self):
         for row, t in enumerate(self.displayed):
             self.mark_row(row, t)
+        self.studio.filtered(self.studio.filter)
 
     def mark_row(self, row, t):
         title = self.table.item(row, 1)
@@ -930,6 +1019,9 @@ def application():
     fmt.setDepthBufferSize(24)
     fmt.setSamples(4)
     QSurfaceFormat.setDefaultFormat(fmt)
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        from ctypes import windll
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID("VELVYNIL.Desktop")
     app = QApplication(sys.argv)
     app.setApplicationVersion(VERSION)
     app.setWindowIcon(QIcon(str(Path(__file__).parent/"assets"/"velvynil.ico")))

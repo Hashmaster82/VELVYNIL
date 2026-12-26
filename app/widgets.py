@@ -6,25 +6,38 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSlider,
 from .motor import clamp
 
 
+AUTO_HINT = "Недоступно во время автосведения.\nСначала выключите «Автосведение»."
+
+
 STYLE = """
-QWidget { background:#101116; color:#e3e5ed; font: 13px 'Segoe UI'; }
+QWidget { background:#101113; color:#f5efe5; font: 13px 'Segoe UI'; }
 QLabel { background: transparent; }
-QLabel#logo { font: bold 19px 'Segoe UI'; letter-spacing:2px; }
-QLabel#muted { color:#a4a9bc; }
-QPushButton,QComboBox { background:#21232e; border:1px solid #333644;
-    border-radius:6px; padding:6px 10px; font-weight:600; }
-QPushButton:hover,QComboBox:hover { background:#343747; }
-QPushButton:checked,QPushButton#primary { background:#ffc28f; color:#211a19; }
+QLabel#logo { font: bold 19px 'Segoe UI'; letter-spacing:5px; }
+QLabel#muted { color:#c8c4bf; }
+QPushButton,QComboBox { background:#191a1c; border:1px solid #414143;
+    border-radius:6px; padding:6px 8px; font-weight:600; }
+QPushButton:hover,QComboBox:hover { background:#353436; }
+QPushButton:checked,QPushButton#primary { background:#f5d6aa; color:#211a19; }
 QPushButton#primary:hover { background:#ffdaa8; }
-QPushButton:disabled { color:#818698; }
-QProgressBar { background:#21232e; border:none; border-radius:5px;
+QPushButton:disabled,QComboBox:disabled,QMenu::item:disabled { color:#818698; }
+QProgressBar { background:#191a1c; border:none; border-radius:5px;
     color:#fff4e9; font-weight:600; }
 QProgressBar::chunk { background:#92502c; border-radius:5px; }
-QTableWidget { border:none; background:#15161d; alternate-background-color:#191b23;
-    selection-background-color:#32374b; outline:none; }
-QSlider::groove:horizontal { height:4px; border-radius:2px; background:#414554; }
-QSlider::sub-page:horizontal { background:#a8acbc; border-radius:2px; }
-QSlider::handle:horizontal { width:12px; margin:-4px 0; background:#f4f4ff; border-radius:6px; }
+QTableWidget { border:none; background:#101113; alternate-background-color:#141517;
+    selection-background-color:#484037; outline:none; }
+QSlider::groove:horizontal { height:4px; border-radius:2px; background:#47474a; }
+QSlider::sub-page:horizontal { background:#e2c9a8; border-radius:2px; }
+QSlider::handle:horizontal { width:12px; margin:-4px 0; background:#ffe6c4; border-radius:6px; }
+QLineEdit#search { background:#191a1c; border:1px solid #414143; border-radius:5px; padding:6px; }
+QLineEdit#search:focus { border-color:#dbbe98; }
+QPushButton#angle, QPushButton#overview { background:transparent; border:none; border-radius:0; }
+QPushButton#angle:hover, QPushButton#overview { border-bottom:2px solid #efd1a8; }
+QLabel#library { font:bold 16px 'Segoe UI'; }
+QHeaderView::section { background:#101113; color:#b7b4af; border:none; border-bottom:1px solid #454548; padding:4px; }
+QTableWidget::item { padding:3px; border-bottom:1px solid #2d2d30; }
+QSlider#cross::handle:horizontal { width:14px; margin:-9px 0; border-radius:2px;
+    background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #80786d,stop:0.5 #fff0dd,stop:1 #948575); }
+QSlider#cross::sub-page:horizontal { background:#47474a; }
 QToolTip { color:white; background:#222330; }
 """
 
@@ -89,7 +102,7 @@ class Wave(QWidget):
         self.setToolTip("Перемотка · колесо меняет масштаб")
 
     def region(self):
-        d = self.ui.mixer.decks[self.i]
+        d = self.ui.mixer.visible.decks[self.i]
         span = d.duration/self.zoom
         return clamp(d.pos-span/2,0,d.duration-span),span
 
@@ -98,7 +111,7 @@ class Wave(QWidget):
         self.update()
 
     def mousePressEvent(self, e):
-        d = self.ui.mixer.decks[self.i]
+        d = self.ui.mixer.visible.decks[self.i]
         if d.audio:
             if not self.drag_region:
                 self.drag_region = self.region()
@@ -111,7 +124,7 @@ class Wave(QWidget):
         self.drag_region = None
 
     def paintEvent(self, e):
-        d = self.ui.mixer.decks[self.i]
+        d = self.ui.mixer.visible.decks[self.i]
         if not d.audio:
             return
         p = QPainter(self)
@@ -132,12 +145,16 @@ class Wave(QWidget):
             p.setPen(Qt.white)
             p.drawText(5,12,f"×{self.zoom}")
         peaks = d.audio.peaks
-        color = QColor(("#ff987c", "#70dfd4")[self.i])
+        color = QColor(("#ffa47b", "#96ded5")[self.i])
         for x in range(0, w, 3):
             size = min(h, max(2, int(peaks[min(len(peaks)-1,int((start+span*x/w)*len(peaks)/d.duration))]*h*1.6)))
             color.setAlpha(255 if x < cursor else 130)
             p.fillRect(x, (h-size)//2, 2, size, color)
-        p.fillRect(int(cursor), 0, 2, h, Qt.white)
+        p.fillRect(int(cursor), 0, 2, h, QColor("#ffe6c4"))
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ffe6c4"))
+        p.drawEllipse(int(cursor)-3, 0, 8, 8)
         p.end()
 
 
@@ -148,7 +165,7 @@ class Panel(QWidget):
         col = QVBoxLayout(self)
         col.setContentsMargins(4, 2, 4, 2)
         tag = QLabel("AB"[i])
-        tag.setStyleSheet("font:bold 18px 'Segoe UI'; color:"+("#ff987c", "#70dfd4")[i])
+        tag.setStyleSheet("font:bold 18px 'Segoe UI'; color:"+("#ffa47b", "#96ded5")[i])
         self.title = QLabel()
         self.title.setTextFormat(Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -168,7 +185,7 @@ class Panel(QWidget):
                            self.tempo, self.pitch, "Уровень", self.level))
 
     def refresh(self):
-        d = self.d
+        d = self.wave.ui.mixer.visible.decks[self.wave.i]
         title = d.audio.title if d.audio else "Перетащите трек"
         self.title.setText(self.title.fontMetrics().elidedText(title, Qt.ElideRight, self.title.width()))
         self.title.setToolTip(title)

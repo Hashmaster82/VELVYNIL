@@ -34,6 +34,26 @@ def resting(deck):
                 deck.pos, deck.v)
 
 
+def cue_motion(pose, cue, duration, remaining, rate, settled):
+    """Подводка винила к первому удару. Время отсчитываем от начала перехода."""
+    pose.spin = cue
+    # До старта остаётся всё меньше времени на проверку точки входа.
+    # Для каждого жеста заданы начало, разгон с торможением, откат и ход.
+    for start, forward, back, travel in ((4.6, 1.10, .65, .74),
+                                         (2.55, .77, .51, .49),
+                                         (1.04, .48, .36, .27)):
+        t = start-remaining
+        if 0 <= t < forward+back:
+            reverse = t >= forward
+            span = back if reverse else forward
+            x = (t-forward if reverse else t)/span
+            distance = travel*settled
+            pose.spin += distance*ease(1-x if reverse else x)
+            pose.speed = distance*6*x*(1-x)*rate/span*(-1 if reverse else 1)
+            break
+    pose.fraction = min(1., pose.spin/(duration or 1))
+
+
 class Change:
     def __init__(self, deck, now):
         self.old = resting(deck)
