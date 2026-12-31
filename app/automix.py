@@ -9,6 +9,9 @@ from .harmony import MusicMap, analyze_music, compatible
 
 
 FPS = 100  # Шаг огибающих, отдельно от частоты дискретизации записи.
+AUTOMIX_2 = 6
+AUTOMIX_3 = 7
+AUTOMIX_31 = 8
 
 
 def envelopes(samples, rate):
@@ -245,6 +248,11 @@ class Plan:
     clash: bool = False
     recovery_delay: float = 0.
     recovery_duration: float = 0.
+    mid_swap: float | None = None  # По умолчанию середина следует за басом.
+    high_shift: float = 0.  # Доля перехода, + позднее вступление B, − ранний уход A.
+    bridge: bool = False
+    wait_tempo: bool = False
+    keep_tempo: bool = False
 
     def plan_recovery(self, mix):
         # 24 такта по умолчанию. Ищем длинный провал атак баса и перкуссии.
@@ -372,7 +380,7 @@ def edge_transition(a, b, pos, speed, reserve=0, style=0):
     return free_transition(a, b, pos+left-length, length, b.mix.start, speed)
 
 
-def phrases(mix, incoming, bars, earliest):
+def phrases(mix, incoming, bars, earliest, *, limit=None, allow_break=None):
     grids = [mix.intro if incoming else mix.outro, *mix.sections]
     seen = set()
     for g in grids:
@@ -380,6 +388,11 @@ def phrases(mix, incoming, bars, earliest):
             continue
         count = 4*bars
         length = count*g.beat
+        if limit is not None:
+            if incoming and g.first > mix.start+limit:
+                continue
+            if not incoming and g.first+len(g.hits)*g.beat < mix.end-limit:
+                continue
         offset = g.phrase or 0
         if not incoming and g is mix.outro:
             end = phrase_end(mix)
@@ -398,7 +411,9 @@ def phrases(mix, incoming, bars, earliest):
                     continue
                 skipped = mix.end-t-length
             key = round(t, 1), round(g.bpm, 1)
-            if key in seen or not g.stable(t, count):
+            if key in seen or (limit is not None and skipped > limit):
+                continue
+            if not g.stable(t, count) and not (allow_break and allow_break(g, i, count)):
                 continue
             seen.add(key)
             notes = mix.music.section_key(t, length) if mix.music else None
@@ -406,6 +421,24 @@ def phrases(mix, incoming, bars, earliest):
 
 
 def transition(a, b, pos, speed, reserve=0, style=0):
+    if style == AUTOMIX_3:
+        from .automix3 import select
+        return select(a, b, pos, speed, reserve)
+    if style in (AUTOMIX_2, AUTOMIX_31):
+        plan = _select(a, b, pos, speed, reserve, 0, preserve=True)
+        if style == AUTOMIX_31 and plan.bars < 16:
+            # Второй шанс для длинной фразы только на уходящей деке.
+            # Не платим за неё более поздним входом B или конфликтом партий.
+            longer = _select(a, b, pos, speed, reserve, 0, preserve=True, extend_to=plan.cue)
+            if longer.bars == 16 and not longer.clash and longer.mid_span > .36:
+                plan = longer
+        if plan.bars in (16, 32):
+            _arrange(plan, a.mix, b.mix, protect_accent=style == AUTOMIX_31)
+        return plan
+    return _select(a, b, pos, speed, reserve, style)
+
+
+def _select(a, b, pos, speed, reserve, style, preserve=False, extend_to=None):
     base = edge_transition(a, b, pos, speed, reserve, style)
     if style >= 4:
         return base
@@ -415,13 +448,24 @@ def transition(a, b, pos, speed, reserve=0, style=0):
 
     best = cost(base.bars, base.clash, base.mid_span == .36, 0) if base.bars else .85
     choice = None
-    for bars in ((32,16,8,4), (32,16,8,4), (16,8,4), (4,))[style]:
+    lengths = ((32,16,8,4), (32,16,8,4), (16,8,4), (4,))[style]
+    if extend_to is not None:
+        lengths = (16,)
+    for bars in lengths:
         if -bars/16+.09 >= best:
             break
         left = sorted(phrases(a.mix, False, bars, pos+reserve), key=lambda p:p[0])
         if not left:
             continue
         right = sorted(phrases(b.mix, True, bars, 0), key=lambda p:p[0])
+        if preserve:
+            # Ограничиваем только поиск внутренних фраз. Отсчёт от слышимых
+            # границ, уже проигранное время и начальная тишина не учитываются.
+            fraction, seconds = (.25, 120) if extend_to is not None else (.2, 60)
+            left = [p for p in left if p[0] <= fraction and a.mix.end-p[1]-4*bars*p[2].beat <= seconds]
+            right = [p for p in right if p[0] <= .2 and p[1]-b.mix.start <= 60]
+            if extend_to is not None:
+                right = [p for p in right if p[1] <= extend_to+.02]
         for lost, start, x, k1, d1 in left:
             for skip, cue, y, k2, d2 in right:
                 if cost(bars, False, False, lost+skip)+.09 >= best:
@@ -440,3 +484,73 @@ def transition(a, b, pos, speed, reserve=0, style=0):
     if choice and choice.bars == 32:
         choice.swap = bass_swap(a.mix, b.mix, choice.start, choice.cue, choice.length/128, choice.ratio)
     return choice or base
+
+
+def _bar_levels(mix, start, length, bars):
+    """RMS низа и середины по тактам с учётом усиления исходной записи."""
+    edges = np.rint(np.linspace(start, start+length, bars+1)*FPS).astype(int)
+    levels = mix.levels[:, 1:3]
+    edges = edges.clip(0, len(levels))
+    if np.any(np.diff(edges) <= 0):
+        return None
+    return np.array([np.sqrt(np.mean(levels[i:j]**2, axis=0))
+                     for i, j in zip(edges, edges[1:])]) * mix.trim
+
+
+def _arrange(plan, a, b, *, protect_accent=False):
+    left = _bar_levels(a, plan.start, plan.length, plan.bars)
+    right = _bar_levels(b, plan.cue, plan.length*plan.ratio, plan.bars)
+    if left is None or right is None:
+        return
+    if protect_accent and plan.bars == 32 and plan.swap != .5:
+        if not _bass_support(left, right, plan.swap):
+            plan.swap = .5
+    center = round(plan.swap*plan.bars)
+    if plan.bars == 16:
+        # Проверяем сам стык и соседние такты. Тишина с обеих сторон
+        # не должна выигрывать за счёт одинаково низких уровней.
+        def jump(i):
+            x, y = left[i-2:i, 0], right[i:i+2, 0]
+            if min(x.min(), y.min()) < .015:
+                return np.inf
+            return max(abs(20*np.log10(x[-1]/y[0])),
+                       abs(20*np.log10(x.mean()/y.mean())))
+
+        candidates = (4, 12)
+        if protect_accent:
+            candidates = [i for i in candidates if _bass_support(left, right, i/16)]
+        best = min(candidates, key=jump, default=8)
+        baseline, alternative = jump(8), jump(best)
+        if ((np.isfinite(baseline) or protect_accent) and np.isfinite(alternative)
+                and alternative+3 <= baseline):
+            plan.swap = best/16
+            plan.mid_swap = .5
+
+    if plan.clash or plan.mid_span <= .36:
+        return
+    # Если у одной деки есть свободное место в середине, оставляем
+    # ведущую партию другой ещё на четыре такта или вводим её раньше.
+    def leads(i):
+        x, y = np.median(left[i:i+4, 1]), np.median(right[i:i+4, 1])
+        if x >= .05 and y < .07 and x >= 1.6*y:
+            return 1
+        if y >= .05 and x < .07 and y >= 1.6*x:
+            return -1
+        return 0
+
+    late = leads(center) == 1
+    early = leads(center-4) == -1
+    if late != early:
+        plan.mid_swap = (center + (4 if late else -4))/plan.bars
+
+
+def _bass_support(left, right, swap):
+    """3.1 меняет центр только ради устойчивой опоры на соседней фразе."""
+    # Берём именно те такты, на которых изменится источник низа. Рост
+    # уровня на границе фраз сам по себе не повод переносить акцент.
+    center, other = len(left)//2, round(swap*len(left))
+    lo, hi = sorted((center, other))
+    current, alternate = (left, right) if other < center else (right, left)
+    old, new = current[lo:hi, 0], alternate[lo:hi, 0]
+    # Не менее трёх из четырёх тактов выигрывают около 6 дБ.
+    return np.mean((new >= .03) & (new >= 2*old)) >= .75

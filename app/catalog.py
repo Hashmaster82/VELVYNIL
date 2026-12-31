@@ -111,12 +111,35 @@ def describe(audio):
     return energy, sections
 
 
-def smart_order(tracks, current, mood):
+def _energy_path(tracks, mood):
+    # Размещаем доступные уровни по форме сета. Абсолютная цель могла
+    # оставить самый тихий трек на конец разогрева.
+    energy = sorted(t.energy for t in tracks if hasattr(t, "profile"))
+    if not energy:
+        return [0.]
+    contour = np.interp(np.linspace(0., 1., len(energy)), (0., .35, .65, .8, 1.), (
+        (.18, .38, .6, .55, .85),   # Разогрев
+        (.65, .9, .78, .7, .95),   # Вечеринка
+        (.22, .33, .42, .25, .2),  # Ночной эфир
+        (.85, .65, .5, .38, .15),  # Закат
+    )[mood])
+    path = np.empty(len(energy))
+    path[np.argsort(contour, kind="stable")] = energy
+    return path.tolist()
+
+
+def smart_order(tracks, current, mood, *, advanced=False):
     remaining = [t for t in tracks if t is not current]
     result = []
+    if advanced:
+        path = _energy_path(remaining, mood)
     while remaining:
-        x = len(result)/max(1,len(tracks)-1)
-        target = (x,.85,.25,1-x)[mood]
+        if advanced:
+            target = path[min(len(result), len(path)-1)]
+            after = path[min(len(result)+1, len(path)-1)]
+        else:
+            x = len(result)/max(1,len(tracks)-1)
+            target = (x,.85,.25,1-x)[mood]
         def score(t):
             if not hasattr(t,"profile"):
                 return 100
@@ -125,6 +148,14 @@ def smart_order(tracks, current, mood):
                 plan = edge_transition(current.profile,t.profile,0,1)
                 cost += .65*(1-plan.bars/32) + .3*plan.clash
                 cost += min(.55, abs((t.bpm or 0)-(current.bpm or 0))/40)
+            if advanced:
+                # Не заканчиваем на записи, из которой будет трудно выйти.
+                # Для второго шага достаточно чисел из готовых профилей.
+                future = (abs(n.energy-after)+min(.6, abs((n.bpm or 0)-(t.bpm or 0))/20)
+                          for n in candidates if n is not t and hasattr(n, "profile"))
+                cost += .45*min(future, default=0.)
+                if hasattr(current, "energy"):
+                    cost += .4*max(0., abs(t.energy-current.energy)-.22)
             return cost
         # Сравниваем полные переходы только у ближайших кандидатов.
         if len(remaining)>12:

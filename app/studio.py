@@ -11,12 +11,16 @@ from PySide6.QtWidgets import (QMenu, QMessageBox, QInputDialog, QFileDialog,
     QListWidget, QListWidgetItem, QDialog, QVBoxLayout, QLineEdit, QListView)
 
 from . import catalog, music
+from .automix import AUTOMIX_2, AUTOMIX_3, AUTOMIX_31
 from .widgets import AUTO_HINT, clock
 
 NO_OUTPUT = "Нет аудиовыхода. Выберите устройство в «Выходы звука…» и перезапустите VELVYNIL."
 PROFILES = {"Digital": (0,0,0,0), "New Vinyl": (.0006,0,0,0),
             "Vintage": (.002,.022,1.3,.0007), "Old Record": (.005,.065,2,.003)}
-STYLES = ["Авто", "Плавное", "Клубное", "Энергичное", "Радио", "Минимальное вмешательство"]
+STYLES = ["Авто", "Плавное", "Клубное", "Энергичное", "Радио", "Минимальное вмешательство",
+          "AUTOMIX 2.0", "AUTOMIX 3.0", "AUTOMIX 3.1"]
+COMPARE_STYLES = (0, AUTOMIX_2, AUTOMIX_3, AUTOMIX_31)
+MIX_HINT = "Правый щелчок — выбор режима и сравнение переходов A → B"
 
 
 def action(menu, title, fn, checked=None):
@@ -46,6 +50,11 @@ class Studio:
         self.last = [None,None]
         self.peak = 0
         self.filter = 0
+        w.toggle.setText(self.mix_label())
+        w.toggle.setContextMenuPolicy(Qt.CustomContextMenu)
+        w.toggle.customContextMenuRequested.connect(self.mix_menu)
+        w.toggle.setToolTip(MIX_HINT)
+        self.previewing = False
         w.table.setContextMenuPolicy(Qt.CustomContextMenu)
         w.table.customContextMenuRequested.connect(self.context)
         QShortcut("F2",w,activated=self.menu)
@@ -119,6 +128,35 @@ class Studio:
                 steps.append(f"Остановите деку {tag}.")
         return "\n".join(steps)
 
+    def mix_label(self):
+        style = self.w.mixer.style
+        return STYLES[style] if style in COMPARE_STYLES[1:] else "AUTOMIX"
+
+    def select_style(self, i):
+        w = self.w
+        previous, w.mixer.style = w.mixer.style, i
+        w.toggle.setText(self.mix_label())
+        if ((previous == AUTOMIX_3) != (i == AUTOMIX_3)
+                and w.order.currentIndex() == music.Order.SMART and not w.auto and not w.tempo_job):
+            w.show_rows(w.smart_order())
+
+    def styles(self, menu):
+        for i in (*COMPARE_STYLES, *range(1, AUTOMIX_2)):
+            action(menu, STYLES[i], lambda i=i:self.select_style(i), self.w.mixer.style == i)
+
+    def mix_menu(self, pos):
+        w = self.w
+        menu = QMenu(w)
+        menu.addSection("Стиль следующего перехода")
+        self.styles(menu)
+        menu.addSection("Сравнить A → B")
+        for i in COMPARE_STYLES:
+            item = action(menu, "Слушать · "+STYLES[i], lambda i=i:self.listen(i))
+            w.availability(item, self.preview_hint(), menu)
+        action(menu, "Остановить предпрослушивание", lambda:w.command("preview"))
+        menu.exec(w.toggle.mapToGlobal(pos))
+        menu.deleteLater()
+
     def menu(self):
         w = self.w
         m = QMenu(w)
@@ -135,9 +173,7 @@ class Studio:
         w.availability(dj.menuAction(), AUTO_HINT if w.auto else "", m)
         for i,label in enumerate(catalog.MOODS):
             action(dj,label,lambda i=i:self.mood(i),w.mood==i)
-        style = m.addMenu("Стиль следующего перехода")
-        for i,label in enumerate(STYLES):
-            action(style,label,lambda i=i:setattr(w.mixer,"style",i),w.mixer.style==i)
+        self.styles(m.addMenu("Стиль следующего перехода"))
         listen = action(m,"Прослушать переход A → B",self.listen)
         w.availability(listen, self.preview_hint(), m)
         action(m,"Остановить предпрослушивание",lambda:w.command("preview"))
@@ -198,8 +234,33 @@ class Studio:
         except Exception as e:
             QMessageBox.warning(self.w,"MIDI",str(e))
 
-    def listen(self):
-        self.w.command("preview", value=self.w.mixer.preview_plan())
+    def plan_hint(self, plan, side, style):
+        a, b = self.w.mixer.decks
+        if side:
+            a, b = b, a
+        tail = max(0., a.audio.mix.end-plan.start-plan.length)
+        head = max(0., plan.cue-b.audio.mix.start)
+        labels = "BA" if side else "AB"
+        lines = [f"{STYLES[style]} · {plan.bars} т." if plan.bars else STYLES[style],
+                 f"Пропуск · конец {labels[0]} {tail:.1f} с + начало {labels[1]} {head:.1f} с = {tail+head:.1f} с"]
+        if plan.bars:
+            mid = plan.swap if plan.mid_swap is None else plan.mid_swap
+            lines.append(f"Бас после {plan.bars*plan.swap:g} т. · середина после {plan.bars*mid:g} т.")
+        if plan.high_shift:
+            lines.append("Поздний вход верхов" if plan.high_shift > 0 else "Ранний уход верхов")
+        if plan.bridge:
+            lines.append("Переход через брейк")
+        if plan.keep_tempo:
+            lines.append("Общий темп трёх записей")
+        return "\n".join(lines)
+
+    def listen(self, style=None):
+        mixer = self.w.mixer
+        style = mixer.style if style is None else style
+        plan = mixer.preview_plan(style)
+        self.w.command("preview", value=plan)
+        self.previewing = True
+        self.w.toggle.setToolTip(self.plan_hint(plan, 0, style)+"\n"+MIX_HINT)
 
     def record(self):
         stream = self.w.stream
@@ -347,6 +408,9 @@ class Studio:
 
     def tick(self,now):
         w = self.w
+        if self.previewing and not w.mixer.preview:
+            self.previewing = False
+            w.toggle.setToolTip(MIX_HINT)
         if self.midi:
             try:
                 for msg in self.midi.iter_pending():

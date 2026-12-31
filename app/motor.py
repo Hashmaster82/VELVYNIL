@@ -5,7 +5,7 @@ from threading import RLock
 import numpy as np
 from scipy.signal import lfilter
 
-from .automix import transition
+from .automix import AUTOMIX_3, AUTOMIX_31, transition
 
 
 def clamp(x, low=0, high=1):
@@ -21,9 +21,13 @@ def blend(plan, f):
     """Кривые низа, середины и верха. Все три привязаны к долям записи."""
     # Сначала впускаем тарелки, затем удерживаем оба рисунка перкуссии.
     # Середина меняется вокруг выбранной границы фразы.
-    high = .5*(smooth(f*3)+smooth(f*3-2))
-    width = min(plan.mid_span, 2*min(plan.swap, 1-plan.swap))
-    mid = smooth(.5+(f-plan.swap)/width)
+    h = f
+    if plan.high_shift:
+        h = (f-max(0., plan.high_shift))/(1-abs(plan.high_shift))
+    high = .5*(smooth(h*3)+smooth(h*3-2))
+    center = plan.swap if plan.mid_swap is None else plan.mid_swap
+    width = min(plan.mid_span, 2*min(center, 1-center))
+    mid = smooth(.5+(f-center)/width)
     if plan.clash:
         # Тихий подвод до обмена и такой же хвост после него.
         mid = .84*mid + .16*smooth(f)
@@ -171,20 +175,21 @@ class Mixer:
         self.lock = RLock()
         self.decks = [Deck(), Deck()]
         self.volume = .75
-        self.style = 0
+        self.style = AUTOMIX_31
         self.limiter = self.over = False
         self.preview = None
         self.cross = .5
         self._fade_left = 0
         self.plan = self.finished = None
+        self.link_bpm = None
 
     @property
     def visible(self):
         return self.preview or self
 
-    def preview_plan(self):
+    def preview_plan(self, style=None):
         a, b = self.decks
-        plan = transition(a.audio, b.audio, 0., 1., style=self.style)
+        plan = transition(a.audio, b.audio, 0., 1., style=self.style if style is None else style)
         if plan.bars:
             plan.plan_recovery(b.audio.mix)
         return plan
@@ -223,13 +228,23 @@ class Mixer:
 
     def cancel(self):
         self.plan = self.finished = None
+        self.link_bpm = None
         for deck in self.decks:
             deck.bass, deck.returning = 1, False
 
-    def queue(self, i, reserve=0):
+    def queue(self, i, reserve=0, *, more=False):
         a, b = self.decks[i], self.decks[1-i]
         speed = 1 if a.returning else a.speed
         plan = transition(a.audio, b.audio, a.pos, speed, reserve*max(1., a.speed), self.style)
+        if self.style == AUTOMIX_3 and plan.bars >= 16 and not (plan.clash or plan.bridge):
+            bpm = 240*plan.bars/plan.length
+            if (self.link_bpm and abs(bpm*a.speed-self.link_bpm) < .15
+                    and abs(a.speed-1) <= .02 and abs(a.speed*plan.ratio-1) <= .02):
+                # Сетка следующей пары уже проверена. Продлеваем темп не более
+                # чем на одну связку A → B → C, без накопления поправок.
+                plan.keep_tempo = True
+            elif more and abs(speed*plan.ratio-1) <= .02:
+                plan.wait_tempo = True
         if plan.bars:
             plan.plan_recovery(b.audio.mix)
         self.schedule(i, plan)
@@ -237,6 +252,10 @@ class Mixer:
     def schedule(self, i, plan):
         self.side, self.plan = i, plan
         a = self.decks[i]
+        if plan.keep_tempo:
+            a.returning = False
+        self.link_bpm = (240*plan.bars*(1 if a.returning else a.speed)/plan.length
+                         if plan.wait_tempo else None)
         # На короткой записи возврат питча должен завершиться до новой фразы.
         available = (plan.start-a.pos)/max(1., a.speed)
         if a.returning and available < a.recovery-a.elapsed:
@@ -276,7 +295,8 @@ class Mixer:
             a.play, a.v = False, 0
             a.bass = b.bass = 1
             if m.bars:
-                b.recover(m.recovery_duration or 36., m.recovery_delay/b.speed)
+                delay = max(m.recovery_delay/b.speed, 12. if m.wait_tempo else 0.)
+                b.recover(m.recovery_duration or 36., delay)
             self.plan = None
         return out
 

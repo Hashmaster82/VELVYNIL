@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QToolTip, QComboBox, QFileDialog, Q
     QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import VERSION, music, catalog
+from .automix import AUTOMIX_3
 from .studio import Studio
 from .change import Change, CYCLE, HALF, resting, cue_motion, ease
 from .motor import Mixer, clamp
@@ -116,6 +117,7 @@ class Window(QWidget):
         self.last_playlist = None
         self.tempo_job = None
         self.waiting_tempo = False
+        self.smart_advanced = False
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.pending = [None, None]
         self.reader = ThreadPoolExecutor(max_workers=1)
@@ -620,9 +622,14 @@ class Window(QWidget):
         d = self.mixer.decks[i]
         current = self.first_track or (d.audio.track if d.play and d.audio else None)
         if self.order.currentIndex() == music.Order.SMART:
-            ordered = catalog.smart_order(self.library, current, self.mood) if current in self.library else list(self.displayed)
             if current in self.library:
+                ordered = self.smart_order(current)
                 self.show_rows([current,*ordered])
+            elif self.smart_advanced != (self.mixer.style == AUTOMIX_3):
+                ordered = self.smart_order()
+                self.show_rows(ordered)
+            else:
+                ordered = list(self.displayed)
             self.remaining = deque(ordered)
         else:
             self.remaining = deque(play_order(self.library, current, self.order.currentIndex()))
@@ -700,6 +707,11 @@ class Window(QWidget):
             self.save_bpm()
         self.mark_row(row, track)
 
+    def smart_order(self, current=None):
+        self.smart_advanced = self.mixer.style == AUTOMIX_3
+        return catalog.smart_order(self.library, current, self.mood,
+                                   advanced=self.smart_advanced)
+
     def scan_tempo(self):
         if self.tempo_job:
             if not self.tempo_job[1].done():
@@ -714,7 +726,7 @@ class Window(QWidget):
                 self.tempo_job = row, self.pool.submit(music.profile, track) if smart else self.pool.submit(music.read_tempo, track.path)
                 return
         self.tempo_progress.hide()
-        self.show_rows(catalog.smart_order(self.library, None, self.mood) if self.order.currentIndex() == music.Order.SMART else play_order(self.library, None, music.Order.TEMPO))
+        self.show_rows(self.smart_order() if self.order.currentIndex() == music.Order.SMART else play_order(self.library, None, music.Order.TEMPO))
         if self.waiting_tempo:
             self.begin_queue()
 
@@ -763,7 +775,7 @@ class Window(QWidget):
                 change = self.changes[i]
                 now = monotonic()
                 remaining = CYCLE-min(HALF, change.elapsed(now)) if change else 0
-                m.queue(1-i, remaining)
+                m.queue(1-i, remaining, more=bool(self.remaining))
                 if change:
                     active = m.decks[1-i]
                     available = (m.plan.start-active.pos)/max(1., active.speed)
@@ -772,6 +784,7 @@ class Window(QWidget):
                     self.stream.send("plan", 1-i, m.plan)
                 bars = m.plan.bars
                 self.mode.setText(f"Переход · {bars} т." if bars else "Плавный переход")
+                self.mode.setToolTip(self.studio.plan_hint(m.plan, 1-i, m.style))
             else:
                 self.mode.clear()
             if action == "play_a":
